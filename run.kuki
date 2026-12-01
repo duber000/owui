@@ -1,0 +1,641 @@
+# run.kuki — agent mode: one-shot runs and interactive chat
+#
+# Layers per-invocation flags over Config, assembles the system prompt from
+# the environment (cwd, git, allowlist, MCP resources, AGENTS.md), wires
+# the agent's callbacks to either a decorated terminal or the --json event
+# stream, and runs either a single request or a readline chat loop.
+
+petiole main
+
+import "context"
+import "fmt"
+import "io"
+import "os"
+import "os/signal" as gosignal
+import "path/filepath"
+import "runtime"
+import "stdlib/cli"
+import "stdlib/color"
+import "stdlib/files"
+import "stdlib/git"
+import "stdlib/input"
+import "stdlib/llm/chat"
+import "stdlib/signal"
+import "stdlib/slice"
+import "stdlib/string" as strpkg
+import "stdlib/term"
+import "strconv"
+import "syscall"
+import "time"
+
+# RunOptions carries the per-invocation flags that layer over Config.
+type RunOptions
+    Chat: bool
+    Raw: bool
+    JSON: bool
+    ForceTools: bool
+    NoTools: bool
+    Quiet: bool
+    Verbose: bool
+    System: string
+    Ask: bool
+    Yolo: bool
+    MaxRounds: int
+    Temperature: float64
+    Timeout: time.Duration
+    Resume: string
+    Continue: bool
+
+func parseRunOptions(args: cli.Args) RunOptions
+    temperature := strconv.ParseFloat(cli.GetString(args, "temperature"), 64) onerr 0
+    timeout := time.ParseDuration(cli.GetString(args, "timeout")) onerr 0
+    return RunOptions{
+        Chat: cli.GetBool(args, "chat"),
+        Raw: cli.GetBool(args, "raw"),
+        JSON: cli.GetBool(args, "json"),
+        ForceTools: cli.GetBool(args, "tools"),
+        NoTools: cli.GetBool(args, "no-tools"),
+        Quiet: cli.GetBool(args, "quiet"),
+        Verbose: cli.GetBool(args, "verbose"),
+        System: cli.GetString(args, "system"),
+        Ask: cli.GetBool(args, "ask"),
+        Yolo: cli.GetBool(args, "yolo"),
+        MaxRounds: cli.GetIntOr(args, "max-rounds", 0),
+        Temperature: temperature,
+        Timeout: timeout,
+        Resume: cli.GetString(args, "resume"),
+        Continue: cli.GetBool(args, "continue"),
+    }
+
+# ---- Entry: root command with a prompt ----
+
+func runAgentMode(app: reference cli.Command, args: cli.Args) error
+    opts := parseRunOptions(args)
+    cfg := loadConfig() onerr return friendlyError(error)
+    applyOptions(reference of cfg, opts)
+    prompt := gatherPrompt(cli.GetRest(args, "prompt"), cfg)
+
+    if not opts.Chat and (prompt is empty) and not opts.Continue and (opts.Resume is empty)
+        # Bare `owui` — show help rather than failing with "no prompt".
+        cli.RunWithArgs(app, list of string{"owui", "--help"}) onerr discard
+        return empty
+
+    # Resume an existing conversation when asked; otherwise start a fresh
+    # session so even one-shot runs can be continued later. Persistence is
+    # best-effort: an unwritable home must not stop the agent from running.
+    history := empty list of chat.Message
+    session := openSessionBestEffort("")
+    if opts.Resume isnt empty
+        history = loadSession(opts.Resume) onerr return friendlyError(error)
+        session = openSessionBestEffort(opts.Resume)
+    else if opts.Continue
+        latest := latestSessionID()
+        if latest is empty
+            return error "no saved sessions to continue — run `owui sessions` to check"
+        history = loadSession(latest) onerr return friendlyError(error)
+        session = openSessionBestEffort(latest)
+
+    ctx := context.Background()
+    bridge := connectBridges(ctx, cfg.MCPServers) onerr return error
+    defer closeBridges(bridge)
+
+    if not cfg.Quiet and not opts.JSON and files.Exists(projectConfigPath())
+        cli.Error(color.Dim("loaded project config {projectConfigPath()}"))
+
+    return agentMain(cfg, opts, prompt, bridge, history, session)
+
+# openSessionBestEffort returns a session handle, or an inert one (every
+# write is dropped) when the sessions directory can't be created — the
+# agent must still run.
+func openSessionBestEffort(id: string) Session
+    s, err := openSession(id) onerr
+        cli.Error(color.Dim("warning: sessions unavailable ({error}) — this run won't be saved"))
+        return Session{ID: "unsaved", Path: ""}
+
+    return s
+
+# applyOptions folds the flags that have config equivalents into cfg.
+func applyOptions(cfg: reference Config, opts: RunOptions)
+    if opts.Quiet
+        cfg.Quiet = true
+    if opts.Verbose
+        cfg.Verbose = true
+    if opts.MaxRounds > 0
+        cfg.MaxToolRounds = opts.MaxRounds
+    if opts.Temperature > 0.0
+        cfg.Temperature = opts.Temperature
+
+# agentMain builds the agent from config + options and runs it in the
+# requested mode. The bridge is passed in already connected.
+func agentMain(cfg: Config, opts: RunOptions, prompt: string, bridge: reference Bridge, history: list of chat.Message, session: Session) error
+    validateConfig(cfg) onerr return error
+    bridge.ToolTimeout = resolveToolTimeout(cfg)
+
+    if cfg.BuiltInTools and not opts.NoTools
+        registerLocalTools(bridge, cfg) onerr
+            cli.Error(color.Dim("warning: local tools unavailable: {error}"))
+
+    approval := resolveApproval(cfg)
+    if opts.Yolo
+        approval = Approval.Never
+    if opts.Ask
+        approval = Approval.Ask
+
+    a := reference of Agent{
+        Bridge: bridge,
+        Config: cfg,
+        MaxRounds: cfg.MaxToolRounds,
+        Temperature: cfg.Temperature,
+        RequestTimeout: if opts.Timeout > 0 then opts.Timeout else resolveRequestTimeout(cfg),
+        ResultLimit: resolveResultLimit(cfg),
+        Verbose: cfg.Verbose,
+    }
+
+    a.SystemPrompt = buildSystemPrompt(cfg, opts.System, bridge)
+
+    interactive := term.IsTTY(os.Stdin)
+    # Rounds run in parallel only when nothing can pause for a prompt.
+    a.ParallelTools = approval equals Approval.Never or approval equals Approval.Auto and not interactive
+    if approval isnt Approval.Never
+        if approval equals Approval.Ask and not interactive
+            cli.Error(color.Dim(
+                "warning: approval=ask but stdin is not a terminal — state-changing tools will be denied",
+            ))
+        a.Bridge.LocalTools.Approval = func(kind: string, detail: string) (bool, error)
+            return askUser(approval, kind, detail)
+
+    em := newEmitter(opts.JSON)
+
+    if not cfg.Quiet and not opts.JSON and term.IsTTY(os.Stderr)
+        sandboxLabel := strpkg.Or(cfg.SandboxDir, "cwd")
+        cli.Error(color.Dim(
+            "tools: {bridgeToolCount(bridge)} available | sandbox: {sandboxLabel} | model: {cfg.Model}",
+        ))
+
+    if opts.Chat
+        return runChat(cfg, a, em, opts, prompt, history, session)
+    return runOneShot(a, em, opts, prompt, history, session)
+
+# askUser is the interactive confirmation behind write_file/edit_file and
+# mutating run_command. In `auto` mode sandboxed file edits proceed
+# unchallenged (they are reversible); only commands prompt.
+func askUser(approval: Approval, kind: string, detail: string) (bool, error)
+    if not term.IsTTY(os.Stdin)
+        return false, error "approval required for {kind} but stdin is not a terminal (pass --yolo to allow)"
+    if approval equals Approval.Auto and (kind equals "write_file" or kind equals "edit_file")
+        return true, empty
+    fmt.Fprintln(os.Stderr) onerr discard
+    ok := input.Confirm("{color.Yellow("allow {kind}")} {strpkg.Truncate(detail, 160)}? [y/N] ") onerr
+        return false, error
+
+    return ok, empty
+
+# ---- One-shot ----
+
+func runOneShot(a: reference Agent, em: Emitter, opts: RunOptions, prompt: string, history: list of chat.Message, session: Session) error
+    ctx, stop := signal.Context()
+    defer stop()
+
+    isTTY := term.IsTTY(os.Stdout)
+    state := reference of DisplayState{}
+    wireToolCallbacks(a, em, opts, state, isTTY)
+
+    lastChar := "\n"
+    if opts.JSON
+        a.OnText = func(chunk: string)
+            emitText(em, chunk)
+    else
+        a.OnText = func(chunk: string)
+            if chunk isnt empty
+                lastChar = chunk[len(chunk) - 1:]
+            fmt.Print(chunk) onerr discard
+
+    emitSession(em, session.ID, a.Config.Model, bridgeToolCount(a.Bridge))
+    result, err := runAgent(ctx, a, prompt, history)
+
+    # Persist this exchange so --continue can pick it up.
+    appendAll(session, slice.Skip(result.Messages, len(history))) onerr discard
+
+    if err isnt empty
+        if not opts.JSON
+            endThinking(state)
+            if result.Partial isnt empty and lastChar isnt "\n"
+                print("")
+        if opts.JSON
+            emitError(em, friendlyMessage(err))
+            # The event stream already carries the failure; exit non-zero
+            # without cli printing a second, differently-shaped error.
+            cli.ExitCode(1)
+        return friendlyError(err)
+
+    if not opts.JSON
+        endThinking(state)
+        if lastChar isnt "\n"
+            print("")
+        if (isTTY or opts.ForceTools) and not opts.Raw
+            cli.Error(color.Dim(usageFooter(result)))
+        warnOnStop(result, opts.Quiet)
+
+    emitUsage(
+        em,
+        result.Usage.PromptTokens,
+        result.Usage.CompletionTokens,
+        result.Rounds,
+        result.Elapsed.Seconds(),
+    )
+    emitDone(em, result.Stop, result.Content)
+    return empty
+
+# DisplayState tracks what the terminal shows between callbacks so
+# thinking output and text output don't run together.
+type DisplayState
+    InThinking: bool
+
+func endThinking(state: reference DisplayState)
+    if state.InThinking
+        state.InThinking = false
+        fmt.Fprintln(os.Stderr) onerr discard
+
+# wireToolCallbacks routes tool and thinking activity either to a
+# human-readable stderr trace or to the JSON event stream.
+func wireToolCallbacks(a: reference Agent, em: Emitter, opts: RunOptions, state: reference DisplayState, isTTY: bool)
+    showTools := (isTTY or opts.ForceTools) and not opts.JSON
+
+    a.OnToolCallStart = func(name: string)
+        if showTools
+            endThinking(state)
+            cli.Error(color.Yellow("-> {name}"))
+
+    a.OnToolCall = func(id: string, name: string, toolArgs: string)
+        if opts.JSON
+            emitToolCall(em, id, name, toolArgs)
+        else if showTools
+            cli.Error("{color.Dim("   args")} {color.Dim(strpkg.Truncate(toolArgs, 160))}")
+
+    a.OnToolResult = func(id: string, name: string, result: string)
+        ok := not strpkg.HasPrefix(result, "ERROR:")
+        if opts.JSON
+            emitToolResult(em, id, name, ok, result)
+        else if showTools
+            mark := color.Yellow("<- {name}")
+            if not ok
+                mark = color.BrightRed("<- {name}")
+            cli.Error("{mark} {color.Dim(strpkg.Truncate(result, 200))}")
+
+    a.OnThinking = func(chunk: string)
+        if chunk is empty
+            return
+        if opts.JSON
+            emitThinking(em, chunk)
+        else if showTools
+            state.InThinking = true
+            fmt.Fprint(os.Stderr, color.Dim(chunk)) onerr discard
+
+func usageFooter(result: reference RunResult) string
+    text := "({result.Rounds} round(s), {result.Elapsed.Seconds():.1f}s"
+    if result.Usage.TotalTokens > 0
+        text = "{text}, {strpkg.WithCommas(result.Usage.PromptTokens)}+{strpkg.WithCommas(result.Usage.CompletionTokens)} tokens"
+    return "{text})"
+
+# warnOnStop tells the user when the run ended for a reason other than the
+# model finishing — silently truncating is the worst outcome.
+func warnOnStop(result: reference RunResult, quiet: bool)
+    if quiet
+        return
+    if result.Stop equals StopLength
+        cli.Error(color.BrightRed(
+            "stopped early: the model hit max_tokens before finishing — raise max_tokens / OWUI_MAX_TOKENS",
+        ))
+    else if result.Stop equals StopMaxRounds
+        cli.Error(color.BrightRed(
+            "stopped early: hit max_tool_rounds ({result.Rounds}) with tool calls still pending — raise max_tool_rounds or --max-rounds",
+        ))
+
+# ---- Interactive chat ----
+
+# TurnControl lets Ctrl-C cancel the current turn while the chat keeps
+# running; a second Ctrl-C when nothing is running exits.
+type TurnControl
+    Cancel: func()
+    HasCancel: bool
+
+func armInterrupts() reference TurnControl
+    tc := reference of TurnControl{}
+    ch := make(channel of os.Signal)
+    gosignal.Notify(ch, syscall.SIGINT)
+    go
+        for true
+            _sig := receive from ch
+            if tc.HasCancel
+                tc.HasCancel = false
+                tc.Cancel()
+            else
+                print("")
+                cli.Error(color.Dim("exit"))
+                os.Exit(130)
+    return tc
+
+enum ChatAction
+    # None: handled, keep looping.
+    None
+    # Clear: drop history and start a new session file.
+    Clear
+    # Exit: leave the loop.
+    Exit
+    # Send: not a command — treat the text as a prompt.
+    Send
+
+func runChat(cfg: Config, a: reference Agent, em: Emitter, opts: RunOptions, initial: string, history: list of chat.Message, session: Session) error
+    if not cfg.Quiet and not opts.JSON
+        print(color.Dim(
+            "owui chat — model: {cfg.Model} — /help for commands, /exit to quit (Ctrl-C cancels the current turn)",
+        ))
+        print("")
+
+    tc := armInterrupts()
+    state := reference of DisplayState{}
+    isTTY := term.IsTTY(os.Stdout)
+    wireToolCallbacks(a, em, opts, state, isTTY)
+    emitSession(em, session.ID, cfg.Model, bridgeToolCount(a.Bridge))
+
+    prompt := initial
+    for true
+        if prompt is empty
+            if not opts.JSON
+                print("")
+            line := input.ReadLine(color.Bold(color.Cyan("you> "))) onerr
+                break
+
+            prompt = strpkg.TrimSpace(line)
+            if prompt is empty
+                continue
+
+        if strpkg.HasPrefix(prompt, "/")
+            action := handleSlash(cfg, a, prompt)
+            if action is ChatAction.Exit
+                return empty
+            if action is ChatAction.Clear
+                history = empty list of chat.Message
+                fresh, freshErr := openSession("")
+                if freshErr isnt empty
+                    return freshErr
+                session = fresh
+                emitSession(em, session.ID, cfg.Model, bridgeToolCount(a.Bridge))
+                print(color.Green("cleared — new session {session.ID}"))
+            if action is ChatAction.None
+                prompt = ""
+                continue
+
+        turnCtx, cancel := context.WithCancel(context.Background())
+        tc.Cancel = cancel
+        tc.HasCancel = true
+
+        firstChunk := true
+        if opts.JSON
+            a.OnText = func(chunk: string)
+                emitText(em, chunk)
+        else
+            a.OnText = func(chunk: string)
+                if firstChunk
+                    endThinking(state)
+                    fmt.Print("\n{color.Dim(a.Config.Model)}  ") onerr discard
+                    firstChunk = false
+                fmt.Print(chunk) onerr discard
+
+        prevLen := len(history)
+        result, err := runAgent(turnCtx, a, prompt, history)
+        tc.HasCancel = false
+        cancel()
+
+        appendAll(session, slice.Skip(result.Messages, prevLen)) onerr discard
+
+        if err isnt empty
+            if opts.JSON
+                emitError(em, friendlyMessage(err))
+            else
+                endThinking(state)
+                if result.Partial isnt empty
+                    print("")
+                if result.Stop equals StopInterrupted
+                    print(color.Dim("  (interrupted — partial answer kept above)"))
+                else
+                    print(color.BrightRed("error: {friendlyMessage(err)}"))
+                print("")
+            prompt = ""
+            continue
+
+        history = result.Messages
+        if not opts.JSON
+            endThinking(state)
+            if firstChunk and result.Content isnt empty
+                # Streaming produced no chunks (e.g. buffered response) — print normally.
+                print("\n{color.Dim(a.Config.Model)}  {result.Content}")
+            print("")
+            if result.Rounds > 1 or result.Usage.TotalTokens > 0
+                print(color.Dim("  {usageFooter(result)}"))
+            warnOnStop(result, opts.Quiet)
+            print("")
+
+        emitUsage(
+            em,
+            result.Usage.PromptTokens,
+            result.Usage.CompletionTokens,
+            result.Rounds,
+            result.Elapsed.Seconds(),
+        )
+        emitDone(em, result.Stop, result.Content)
+        prompt = ""
+
+    return empty
+
+# handleSlash runs a /command. Anything unrecognised is sent to the model
+# as-is so a pasted path is never swallowed.
+func handleSlash(cfg: Config, a: reference Agent, prompt: string) ChatAction
+    cmd, rest, found := strpkg.Cut(prompt, " ")
+    if not found
+        rest = ""
+    switch cmd
+        when "/exit", "/quit"
+            return ChatAction.Exit
+        when "/clear"
+            return ChatAction.Clear
+        when "/help"
+            print(color.Dim("commands: /clear /model [name] /tools /system /save /help /exit"))
+            return ChatAction.None
+        when "/model"
+            name := strpkg.TrimSpace(rest)
+            if name isnt empty
+                a.Config.Model = name
+                print(color.Green("model set to {name}"))
+            else
+                print(color.Dim("model: {a.Config.Model}"))
+            return ChatAction.None
+        when "/tools"
+            names := bridgeTools(a.Bridge) |> slice.Map(t => t.Function.Name)
+            print(color.Dim(strpkg.Join(names, "  ")))
+            return ChatAction.None
+        when "/system"
+            print(color.Dim(a.SystemPrompt))
+            return ChatAction.None
+        when "/save"
+            print(color.Green(
+                "session saved ({cfg.Model}) — resume with `owui --resume <id>` (see `owui sessions`)",
+            ))
+            return ChatAction.None
+    return ChatAction.Send
+
+# ---- Prompt gathering ----
+
+const maxFileRefBytes: int = 200 * 1024
+
+# gatherPrompt combines piped stdin with positional arguments, then
+# expands @path references to files that exist.
+func gatherPrompt(args: list of string, cfg: Config) string
+    prompt := ""
+    # Read piped stdin whenever it isn't a terminal — pipe context and a
+    # positional prompt combine, e.g. `cat error.log | owui "diagnose this"`.
+    if not term.IsTTY(os.Stdin)
+        data := io.ReadAll(os.Stdin) onerr
+            fallback empty list of byte
+
+        prompt = strpkg.TrimSpace(data as string)
+
+    if args isnt empty
+        argText := strpkg.Join(args, " ")
+        prompt = if prompt isnt empty then "{argText}\n\n{prompt}" else argText
+
+    return expandFileRefs(prompt)
+
+# expandFileRefs inlines small text files referenced as @path — the
+# aider/goose convention. Binary or oversized files are left as-is with a
+# note on stderr.
+func expandFileRefs(prompt: string) string
+    if not strpkg.Contains(prompt, "@")
+        return prompt
+    for _, field in strpkg.Fields(prompt)
+        if not strpkg.HasPrefix(field, "@") or len(field) < 2
+            continue
+        path := strpkg.TrimPrefix(field, "@")
+        if not files.IsFile(path)
+            continue
+        size := files.Size(path) onerr
+            continue
+
+        if size > maxFileRefBytes
+            cli.Error(
+                color.Dim("skipping @{path}: {size} bytes exceeds the inline limit ({maxFileRefBytes})"),
+            )
+            continue
+        content := files.ReadString(path) onerr
+            continue
+
+        if isBinary(content as list of byte)
+            cli.Error(color.Dim("skipping @{path}: binary file"))
+            continue
+        block := "--- {path} ---\n{strpkg.TrimRight(content, "\n")}\n--- end {path} ---"
+        prompt = strpkg.Replace(prompt, field, block, 1)
+    return prompt
+
+# ---- System prompt ----
+
+# buildSystemPrompt resolves the base prompt (flag > file via @path >
+# default) and appends an environment block the model can act on.
+func buildSystemPrompt(cfg: Config, flagSystem: string, bridge: reference Bridge) string
+    base := flagSystem
+    if strpkg.HasPrefix(base, "@")
+        base = files.ReadStringOr(strpkg.TrimPrefix(base, "@"), "") onerr ""
+        if base is empty
+            cli.Error(color.BrightRed("warning: could not read system prompt file {flagSystem}"))
+
+    toolCount := bridgeToolCount(bridge)
+    if base is empty
+        if toolCount > 0
+            base = defaultSystemPrompt
+        else
+            base = noToolsSystemPrompt
+
+    if toolCount equals 0
+        return base
+
+    cwd := os.Getwd() onerr ""
+    sandbox := strpkg.Or(cfg.SandboxDir, cwd)
+    branch := git.CurrentBranch() onerr ""
+
+    lines := list of string{
+        "",
+        "# Environment",
+        "- Working directory (the sandbox root for every file tool): {sandbox}",
+        "- OS: {runtime.GOOS}/{runtime.GOARCH}",
+        "- Date: {time.Now().Format("2006-01-02 15:04 MST")}",
+    }
+    if branch isnt empty
+        lines = append(lines, "- Git branch: {branch}")
+    if bridge.LocalToolNames isnt empty
+        lines = append(lines, "- Commands available to run_command: {bridge.CmdHint}")
+
+    resources := bridgeResourceIndex(bridge)
+    if resources isnt empty
+        lines = append(lines, "", "# MCP resources (read with read_resource)", resources)
+
+    agents := loadAgentsDocs()
+    if agents isnt empty
+        lines = append(lines, "", "# Project context (AGENTS.md)", agents)
+
+    return "{base}\n{strpkg.Join(lines, "\n")}"
+
+# loadAgentsDocs reads AGENTS.md from the working directory and from the
+# enclosing git work-tree root when that is a different directory — the
+# project's instructions live at the root, the user may be in a subfolder.
+func loadAgentsDocs() string
+    cwd := os.Getwd() onerr ""
+    if cwd is empty
+        return ""
+
+    root := cwd
+    dir := cwd
+    for true
+        if files.IsDir(filepath.Join(dir, ".git"))
+            root = dir
+            break
+        parent := filepath.Dir(dir)
+        if parent equals dir
+            break
+        dir = parent
+
+    parts := empty list of string
+    seen := make(StringSet)
+    for _, d in list of string{cwd, root}
+        if seen[d]
+            continue
+        seen[d] = true
+        doc := files.ReadStringOr(filepath.Join(d, "AGENTS.md"), "") onerr ""
+        if doc isnt empty
+            parts = append(parts, doc)
+    return strpkg.Join(parts, "\n\n")
+
+# ---- Errors ----
+
+# friendlyMessage adds a next step to the raw transport/HTTP errors a
+# user is most likely to hit; anything else passes through unchanged.
+func friendlyMessage(err: error) string
+    msg := "{err}"
+    hint := ""
+    if strpkg.Contains(msg, "401") or strpkg.Contains(msg, "403") or strpkg.Contains(msg, "Unauthorized") or strpkg.Contains(msg, "Forbidden")
+        hint = "authentication failed — check the API key for your provider (`owui configure`)"
+    else if strpkg.Contains(msg, "404")
+        hint = "endpoint returned 404 — check llm_base_url / chat_path and that the model exists (`owui models`)"
+    else if strpkg.Contains(msg, "429")
+        hint = "the endpoint rate-limited the request — wait a moment and retry"
+    else if strpkg.Contains(msg, "connection refused") or strpkg.Contains(msg, "permission denied") or strpkg.Contains(msg, "dial tcp") or strpkg.Contains(msg, "no such host")
+        hint = "could not reach the LLM endpoint — is it running? (`owui health`)"
+    else if strpkg.Contains(msg, "context canceled")
+        hint = "interrupted"
+    if hint is empty
+        return msg
+    return "{hint}\n  {msg}"
+
+func friendlyError(err: error) error
+    msg := friendlyMessage(err)
+    if msg equals "{err}"
+        return err
+    return error msg

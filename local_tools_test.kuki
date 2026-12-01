@@ -1,0 +1,285 @@
+# local_tools_test.kuki — behaviour of the built-in sandboxed tools
+
+petiole main
+
+import "os"
+import "path/filepath"
+import "stdlib/files"
+import "stdlib/string" as strpkg
+import "stdlib/test"
+import "testing"
+
+# newSandbox creates a throwaway sandbox root and LocalTools bound to it.
+func newSandbox(t: reference testing.T) (LocalTools, string)
+    dir, err := files.TempDir("owui-test")
+    if err isnt empty
+        t.Fatal("tempdir: {err}")
+    cfg := defaultConfig()
+    cfg.SandboxDir = dir
+    lt, err := buildLocalTools(cfg)
+    if err isnt empty
+        t.Fatal("buildLocalTools: {err}")
+    return lt, dir
+
+func mustRead(t: reference testing.T, lt: LocalTools, path: string) string
+    content, err := lt.Box.ReadString(path)
+    if err isnt empty
+        t.Fatal("read {path}: {err}")
+    return content
+
+func mustWrite(t: reference testing.T, lt: LocalTools, path: string, content: string)
+    err := lt.Box.WriteString(content, path)
+    if err isnt empty
+        t.Fatal("write {path}: {err}")
+
+func mustCall(t: reference testing.T, lt: LocalTools, name: string, argsJSON: string) string
+    out, err := dispatchLocalTool(lt, name, argsJSON)
+    test.AssertNoError(t, err)
+    return out
+
+# callErr invokes a tool that is expected to fail and returns its message.
+func callErr(t: reference testing.T, lt: LocalTools, name: string, argsJSON: string) string
+    _, err := dispatchLocalTool(lt, name, argsJSON)
+    test.AssertError(t, err)
+    return "{err}"
+
+# ---- edit_file ----
+
+func TestEditFileReplacesUniqueSnippet(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "notes.txt", "alpha\nbeta\ngamma\n")
+
+    out := mustCall(t, lt, "edit_file", `{"path":"notes.txt","old_string":"beta","new_string":"BETA"}`)
+
+    test.AssertEqual(t, "alpha\nBETA\ngamma\n", mustRead(t, lt, "notes.txt"))
+    test.AssertContains(t, out, "replaced 1 occurrence(s)")
+
+func TestEditFileRefusesAmbiguousSnippet(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "a.txt", "x\nsame\ny\nsame\n")
+
+    msg := callErr(t, lt, "edit_file", `{"path":"a.txt","old_string":"same","new_string":"z"}`)
+
+    test.AssertContains(t, msg, "matches 2 places")
+    test.AssertEqual(t, "x\nsame\ny\nsame\n", mustRead(t, lt, "a.txt"))
+
+func TestEditFileReplaceAll(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "a.txt", "a\nb\na\n")
+
+    mustCall(
+        t,
+        lt,
+        "edit_file",
+        `{"path":"a.txt","old_string":"a","new_string":"A","replace_all":true}`,
+    )
+
+    test.AssertEqual(t, "A\nb\nA\n", mustRead(t, lt, "a.txt"))
+
+func TestEditFileNotFound(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "a.txt", "hello\n")
+
+    msg := callErr(t, lt, "edit_file", `{"path":"a.txt","old_string":"nope","new_string":"x"}`)
+
+    test.AssertContains(t, msg, "old_string not found")
+    test.AssertEqual(t, "hello\n", mustRead(t, lt, "a.txt"))
+
+func TestEditFileRequiresNewString(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    msg := callErr(t, lt, "edit_file", `{"path":"a.txt","old_string":"x"}`)
+    test.AssertContains(t, msg, "missing new_string")
+
+# ---- read_file ----
+
+func TestReadFileWindow(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "n.txt", "1\n2\n3\n4\n5\n")
+
+    out := mustCall(t, lt, "read_file", `{"path":"n.txt","offset":2,"limit":2}`)
+    test.AssertEqual(t, "2\n3\n\n[showing lines 2-3 of 5 — pass offset=4 to continue]", out)
+
+    # The whole file fits: no annotation.
+    whole := mustCall(t, lt, "read_file", `{"path":"n.txt"}`)
+    test.AssertEqual(t, "1\n2\n3\n4\n5", whole)
+
+func TestReadFileRefusesBinary(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "bin", "\x7fELF\x00\x01")
+
+    msg := callErr(t, lt, "read_file", `{"path":"bin"}`)
+    test.AssertContains(t, msg, "binary file")
+
+func TestReadFileOffsetPastEnd(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "one.txt", "only\n")
+
+    msg := callErr(t, lt, "read_file", `{"path":"one.txt","offset":50}`)
+    test.AssertContains(t, msg, "past the end")
+
+# ---- list_dir ----
+
+func TestListDirMarksDirectories(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    lt.Box.MkDirAll("sub") onerr
+        t.Fatal("mkdir: {error}")
+
+    mustWrite(t, lt, "file.txt", "x")
+
+    out := mustCall(t, lt, "list_dir", `{}`)
+    test.AssertContains(t, out, "sub/")
+    test.AssertContains(t, out, "file.txt")
+    test.AssertFalse(t, strpkg.Contains(out, "file.txt/"))
+
+# ---- grep / search caps ----
+
+func TestGrepCapsMatches(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    body := empty list of string
+    for i from 1 through 300
+        body = append(body, "hit {i}")
+    mustWrite(t, lt, "big.txt", strpkg.Join(body, "\n"))
+
+    out := mustCall(t, lt, "grep_files", `{"pattern":"hit"}`)
+    test.AssertContains(t, out, "[showing 200 of 300 matches")
+    test.AssertFalse(t, strpkg.Contains(out, "hit 201"))
+
+func TestGrepNoMatches(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "a.txt", "nothing here")
+    out := mustCall(t, lt, "grep_files", `{"pattern":"zzzz"}`)
+    test.AssertEqual(t, "(no matches)", out)
+
+# ---- policy ----
+
+func TestReadOnlyCommand(t: reference testing.T)
+    test.AssertTrue(t, readOnlyCommand("git", list of string{"status"}))
+    test.AssertTrue(t, readOnlyCommand("git", list of string{"log", "-n", "5"}))
+    test.AssertTrue(t, readOnlyCommand("ls", empty list of string))
+    test.AssertTrue(t, readOnlyCommand("find", list of string{".", "-name", "x"}))
+    test.AssertFalse(t, readOnlyCommand("git", list of string{"commit", "-m", "x"}))
+    test.AssertFalse(t, readOnlyCommand("find", list of string{".", "-delete"}))
+    test.AssertFalse(t, readOnlyCommand("rm", list of string{"x"}))
+
+func TestGitArgValidator(t: reference testing.T)
+    test.AssertNoError(t, gitArgValidator(list of string{"status"}))
+    test.AssertError(t, gitArgValidator(list of string{"-c", "core.x=1", "status"}))
+    test.AssertError(t, gitArgValidator(list of string{"--config-env=a=b", "log"}))
+
+func TestFindArgValidator(t: reference testing.T)
+    test.AssertNoError(t, findArgValidator(list of string{".", "-name", "*.go"}))
+    test.AssertError(t, findArgValidator(list of string{".", "-exec", "sh"}))
+    test.AssertError(t, findArgValidator(list of string{".", "-delete"}))
+
+func TestArgWithinSandbox(t: reference testing.T)
+    base := "/tmp/sandbox"
+    test.AssertTrue(t, argWithinSandbox(base, "relative/file"))
+    test.AssertTrue(t, argWithinSandbox(base, "/tmp/sandbox/inside"))
+    test.AssertTrue(t, argWithinSandbox(base, "..hidden"))
+    test.AssertTrue(t, argWithinSandbox(base, "-n"))
+    test.AssertFalse(t, argWithinSandbox(base, "../outside"))
+    test.AssertFalse(t, argWithinSandbox(base, "/etc/passwd"))
+
+# ---- run_command ----
+
+func TestRunCommandBlocksDangerousGitFlags(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    msg := callErr(t, lt, "run_command", `{"cmd":"git","args":["-c","alias.x=!sh","status"]}`)
+    test.AssertContains(t, msg, "not allowed")
+
+func TestRunCommandRejectsUnlistedBinary(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    msg := callErr(t, lt, "run_command", `{"cmd":"curl","args":["http://example.com"]}`)
+    test.AssertContains(t, msg, "not in the allowed command list")
+
+func TestRunCommandApprovalGate(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    prompts := 0
+    lt.Approval = func(kind: string, detail: string) (bool, error)
+        prompts = prompts + 1
+        return false, empty
+
+    # Read-only commands never prompt.
+    out, err := dispatchLocalTool(lt, "run_command", `{"cmd":"pwd"}`)
+    test.AssertNoError(t, err)
+    test.AssertEqual(t, 0, prompts)
+    test.AssertNotEmpty(t, out)
+
+    # Mutating commands prompt, and a "no" denies them.
+    msg := callErr(t, lt, "run_command", `{"cmd":"mkdir","args":["x"]}`)
+    test.AssertEqual(t, 1, prompts)
+    test.AssertContains(t, msg, "denied by user")
+
+    # File writes are gated too.
+    msg = callErr(t, lt, "write_file", `{"path":"w.txt","content":"x"}`)
+    test.AssertEqual(t, 2, prompts)
+    test.AssertContains(t, msg, "denied by user")
+
+func TestRunCommandReportsNonZeroExitWithOutput(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    mustWrite(t, lt, "a.txt", "a\n")
+    # `diff` against a missing file exits non-zero but prints why.
+    _, err := dispatchLocalTool(lt, "run_command", `{"cmd":"ls","args":["missing-file"]}`)
+    test.AssertError(t, err)
+    test.AssertContains(t, "{err}", "exited")
+
+func TestCappedRelative(t: reference testing.T)
+    lines := empty list of string
+    for i from 1 through 5
+        lines = append(lines, "/sb/f{i}")
+    out := cappedRelative(strpkg.Join(lines, "\n"), "/sb", 10, "matches")
+    test.AssertEqual(t, "f1\nf2\nf3\nf4\nf5", out)
+    test.AssertEqual(t, "(no matches)", cappedRelative("", "/sb", 10, "matches"))
+
+func TestPrefixedToolNameCapsLength(t: reference testing.T)
+    short := prefixedToolName("srv", "tool")
+    test.AssertEqual(t, "srv_tool", short)
+    long := prefixedToolName("a-very-long-server-name", strpkg.Repeat("x", 80))
+    test.AssertTrue(t, len(long) <= 64)
+
+func TestSanitizeName(t: reference testing.T)
+    test.AssertEqual(t, "a_b_c", sanitizeName("a/b c"))
+
+func TestIsBinary(t: reference testing.T)
+    test.AssertTrue(t, isBinary(list of byte{65, 0, 66}))
+    test.AssertFalse(t, isBinary(list of byte{65, 66, 10}))
+
+func TestFormatRelativeMatches(t: reference testing.T)
+    out := formatRelativeMatches("/sb/x.go\n/sb/y.go\n", "/sb")
+    test.AssertEqual(t, "x.go\ny.go", out)
+
+func TestEffectiveCmdAllowListPrefersConfig(t: reference testing.T)
+    cfg := defaultConfig()
+    test.AssertContains(t, effectiveCmdAllowList(cfg), "git")
+    cfg.CmdAllowList = list of string{"ls"}
+    test.AssertEqual(t, list of string{"ls"}, effectiveCmdAllowList(cfg))
+
+func TestEffectiveGitAllowPrefersConfig(t: reference testing.T)
+    cfg := defaultConfig()
+    test.AssertContains(t, effectiveGitAllow(cfg), "status")
+    cfg.GitAllowList = list of string{"log"}
+    test.AssertEqual(t, list of string{"log"}, effectiveGitAllow(cfg))
+
+func TestCommandPreviewTruncates(t: reference testing.T)
+    p := commandPreview("echo", list of string{strpkg.Repeat("y", 300)})
+    test.AssertTrue(t, len(p) <= 160)
+
+func TestSandboxPathIsDir(t: reference testing.T)
+    lt, dir := newSandbox(t)
+    defer os.RemoveAll(dir)
+    test.AssertEqual(t, filepath.Clean(dir), filepath.Clean(lt.Box.Path))

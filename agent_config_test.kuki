@@ -1,0 +1,196 @@
+# agent_config_test.kuki — agent loop helpers, config resolution, bridge naming
+
+petiole main
+
+import "stdlib/llm/chat"
+import "stdlib/slice"
+import "stdlib/string" as strpkg
+import "stdlib/test"
+# ---- agent.kuki ----
+import "testing"
+
+func TestClipResultLeavesShortResults(t: reference testing.T)
+    test.AssertEqual(t, "short", clipResult("short", 100))
+
+func TestClipResultTruncatesWithNote(t: reference testing.T)
+    s := strpkg.Repeat("a", 1000)
+    out := clipResult(s, 100)
+    test.AssertTrue(t, len(out) < len(s))
+    test.AssertContains(t, out, "[truncated: 900 more characters")
+    test.AssertTrue(t, strpkg.HasPrefix(out, strpkg.Repeat("a", 100)))
+
+func TestClipResultKeepsRuneBoundary(t: reference testing.T)
+    # "é" is two bytes; the cut lands mid-rune and must back off.
+    s := strpkg.Repeat("é", 50)
+    out := clipResult(s, 5)
+    test.AssertTrue(t, strpkg.HasPrefix(out, "éé"))
+    test.AssertContains(t, out, "truncated")
+
+func TestCompactHistoryElidesOldToolResults(t: reference testing.T)
+    msgs := empty list of chat.Message
+    msgs = append(msgs, chat.Message{Role: "system", Content: "sys"})
+    for i from 1 through 10
+        msgs = append(msgs, chat.Message{Role: "tool", Content: "result {i}", ToolCallID: "c{i}"})
+    msgs = append(msgs, chat.Message{Role: "user", Content: "latest"})
+
+    out := compactHistory(msgs, 6)
+
+    test.AssertEqual(t, len(msgs), len(out))
+    test.AssertEqual(t, "sys", out[0].Content)
+    test.AssertContains(t, out[1].Content as string, "elided")
+    test.AssertContains(t, out[4].Content as string, "elided")
+    test.AssertEqual(t, "result 5", out[5].Content)
+    test.AssertEqual(t, "result 10", out[10].Content)
+    test.AssertEqual(t, "latest", out[11].Content)
+
+func TestCompactHistoryKeepsSmallHistories(t: reference testing.T)
+    msgs := list of chat.Message{
+        chat.Message{Role: "tool", Content: "r1", ToolCallID: "c1"},
+        chat.Message{Role: "user", Content: "u"},
+    }
+    out := compactHistory(msgs, 6)
+    test.AssertEqual(t, "r1", out[0].Content)
+
+func TestAddUsageSums(t: reference testing.T)
+    total := addUsage(
+        chat.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+        chat.Usage{PromptTokens: 7, CompletionTokens: 2, TotalTokens: 9},
+    )
+    test.AssertEqual(t, 17, total.PromptTokens)
+    test.AssertEqual(t, 7, total.CompletionTokens)
+    test.AssertEqual(t, 24, total.TotalTokens)
+
+func TestInitMessagesAddsSystemPromptOnce(t: reference testing.T)
+    a := reference of Agent{Bridge: reference of Bridge{LocalToolNames: make(StringSet)}, SystemPrompt: "be terse"}
+    first := initMessages(a, "hi", empty list of chat.Message)
+    test.AssertEqual(t, 2, len(first))
+    test.AssertEqual(t, "be terse", first[0].Content)
+
+    second := initMessages(a, "again", first)
+    test.AssertEqual(t, 3, len(second))
+    test.AssertEqual(t, "User", second[-1].Role.String())
+
+func TestUsageFooterMentionsTokens(t: reference testing.T)
+    r := reference of RunResult{
+        Rounds: 2,
+        Usage: chat.Usage{PromptTokens: 1200, CompletionTokens: 340, TotalTokens: 1540},
+    }
+
+    foot := usageFooter(r)
+    test.AssertContains(t, foot, "2 round(s)")
+    test.AssertContains(t, foot, "1,200+340 tokens")
+
+# ---- config.kuki ----
+
+func TestDefaultConfigOptsIntoMCP(t: reference testing.T)
+    cfg := defaultConfig()
+    test.AssertEqual(t, "", cfg.TerminalMCPURL)
+    test.AssertTrue(t, cfg.MCPServers is empty)
+    test.AssertEqual(t, "auto", cfg.Approval)
+    test.AssertEqual(t, 2000, cfg.ReadLimit)
+
+func TestResolveBaseURLPrecedence(t: reference testing.T)
+    cfg := defaultConfig()
+    test.AssertEqual(t, "http://localhost:3000", resolveBaseURL(cfg))
+
+    cfg.Provider = "hetzner"
+    test.AssertEqual(t, "https://inference.hetzner.com/api/v1", resolveBaseURL(cfg))
+
+    # Legacy webui_url only applies to the openwebui provider.
+    cfg.WebUIURL = "http://legacy:3000/"
+    test.AssertEqual(t, "https://inference.hetzner.com/api/v1", resolveBaseURL(cfg))
+
+    # Explicit override beats everything.
+    cfg.LLMBaseURL = "http://override:8080/"
+    test.AssertEqual(t, "http://override:8080", resolveBaseURL(cfg))
+
+func TestResolveAPIKeyPrecedence(t: reference testing.T)
+    cfg := defaultConfig()
+    cfg.Provider = "ollama"
+    test.AssertEqual(t, "", resolveAPIKey(cfg))
+    cfg.LLMAPIKey = "sk-explicit"
+    test.AssertEqual(t, "sk-explicit", resolveAPIKey(cfg))
+
+func TestResolveMaxTokensUsesPreset(t: reference testing.T)
+    cfg := defaultConfig()
+    cfg.Provider = "hetzner"
+    test.AssertEqual(t, 131072, resolveMaxTokens(cfg))
+    cfg.MaxTokens = 4096
+    test.AssertEqual(t, 4096, resolveMaxTokens(cfg))
+
+func TestResolveLimitsFallBackToDefaults(t: reference testing.T)
+    cfg := defaultConfig()
+    test.AssertEqual(t, 2000, resolveReadLimit(cfg))
+    test.AssertEqual(t, 50000, resolveResultLimit(cfg))
+    cfg.ReadLimit = 0
+    cfg.ResultLimit = -1
+    test.AssertEqual(t, 2000, resolveReadLimit(cfg))
+    test.AssertEqual(t, 50000, resolveResultLimit(cfg))
+
+func TestEnvIntAndFloat(t: reference testing.T)
+    test.AssertEqual(t, 7, envInt("OWUI_TEST_UNSET_VAR", 7))
+    test.AssertEqual(t, 0.5, envFloat("OWUI_TEST_UNSET_VAR", 0.5))
+
+func TestMaskKey(t: reference testing.T)
+    test.AssertEqual(t, "", maskKey(""))
+    test.AssertEqual(t, "--------", maskKey("short"))
+    test.AssertEqual(t, "sk-a...5678", maskKey("sk-abcd1234efgh5678"))
+
+func TestMaskedConfigMasksEverySecret(t: reference testing.T)
+    cfg := defaultConfig()
+    cfg.LLMAPIKey = "sk-abcd1234efgh5678"
+    cfg.MCPServers = make(MCPServers)
+    cfg.MCPServers["x"] = MCPServerConfig{URL: "http://x", APIKey: "sk-abcd1234efgh5678"}
+    out := maskedConfig(cfg)
+    test.AssertEqual(t, "sk-a...5678", out.LLMAPIKey)
+    test.AssertEqual(t, "sk-a...5678", out.MCPServers["x"].APIKey)
+    # The original is untouched.
+    test.AssertEqual(t, "sk-abcd1234efgh5678", cfg.LLMAPIKey)
+
+func TestResolveApprovalFallsBackToAuto(t: reference testing.T)
+    cfg := defaultConfig()
+    cfg.Quiet = true
+    cfg.Approval = "nonsense"
+    test.AssertTrue(t, resolveApproval(cfg) equals Approval.Auto)
+    cfg.Approval = "never"
+    test.AssertTrue(t, resolveApproval(cfg) equals Approval.Never)
+
+func TestValidateConfigRejectsNegativeRounds(t: reference testing.T)
+    cfg := defaultConfig()
+    cfg.MaxToolRounds = -1
+    test.AssertError(t, validateConfig(cfg))
+
+# ---- bridge.kuki ----
+
+func TestPrefixedToolName(t: reference testing.T)
+    test.AssertEqual(t, "srv_do-thing", prefixedToolName("srv", "do-thing"))
+    test.AssertEqual(t, "a_x_b_y", prefixedToolName("a/x", "b y"))
+    long := prefixedToolName("a-very-long-server-name", strpkg.Repeat("x", 80))
+    test.AssertTrue(t, len(long) <= 64)
+
+func TestBridgeToolCountIncludesResourceReader(t: reference testing.T)
+    b := reference of Bridge{
+        Servers: empty list of reference BridgeServer,
+        ToolMap: empty map of string to ToolRoute,
+        Resources: empty list of BridgeResource,
+        ResourceMap: empty map of string to string,
+        LocalToolNames: make(StringSet),
+    }
+
+    test.AssertEqual(t, 0, bridgeToolCount(b))
+    b.Resources = append(b.Resources, BridgeResource{ServerName: "s", URI: "file:///x"})
+    test.AssertEqual(t, 1, bridgeToolCount(b))
+    test.AssertEqual(t, 1, len(bridgeTools(b)))
+    test.AssertEqual(t, ReadResourceTool, slice.FirstOr(bridgeTools(b), chat.Tool{}).Function.Name)
+
+func TestBridgeResourceIndex(t: reference testing.T)
+    b := reference of Bridge{
+        Resources: list of BridgeResource{
+            BridgeResource{ServerName: "s", URI: "file:///a", Description: "doc a"},
+            BridgeResource{ServerName: "s", URI: "file:///b", MIMEType: "text/plain"},
+        },
+    }
+
+    idx := bridgeResourceIndex(b)
+    test.AssertContains(t, idx, "- file:///a — doc a")
+    test.AssertContains(t, idx, "- file:///b (text/plain)")

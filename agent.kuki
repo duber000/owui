@@ -1,77 +1,186 @@
 # Agent — runs the LLM <-> MCP tool call loop
 # Uses stdlib/llm/chat for OpenAI-compatible chat completions (works with Open WebUI)
 # Uses the MCP bridge for tool discovery and execution
+#
+# The loop streams each round, executes any tool calls (concurrently when
+# there is no approval gate), feeds the results back, and repeats until the
+# model answers without tools or the round budget runs out. Context hygiene
+# is enforced here: tool results are clipped to ResultLimit and old tool
+# results in long conversations are elided before being re-sent.
 
 petiole main
 
 import "context"
-import "stdlib/ctx"
+import "stdlib/cli"
+import "stdlib/color"
+import "stdlib/concurrent"
+import "stdlib/ctx" as ctxpkg
 import "stdlib/errors" as errs
 import "stdlib/llm"
 import "stdlib/llm/chat"
-import "stdlib/string" as strpkg
+import "stdlib/slice"
 import "time"
 
-const defaultSystemPrompt: string = "You are a helpful assistant with access to a sandboxed Linux environment via tool calls. You can execute commands, read/write files, search, and manage the filesystem. Use these tools to help the user accomplish their goals. Be concise in your explanations but thorough in your tool usage."
+# Stop reasons reported in RunResult.Stop and the --json `done` event.
+const StopDone: string = "stop"
+
+const StopLength: string = "length"
+
+const StopMaxRounds: string = "max_rounds"
+
+const StopInterrupted: string = "interrupted"
+
+const StopError: string = "error"
+
+const defaultSystemPrompt: string = `You are a capable, careful coding agent working inside a sandboxed Linux environment through tool calls.
+
+How to work:
+- Look before you leap: use grep_files / search_files / list_dir to find the right file, then read only the part you need (read_file accepts offset and limit). Never dump a whole large file if a slice will do.
+- Change existing files with edit_file, not write_file — it is cheaper and far less likely to destroy code you did not mean to touch. Use write_file only to create a file or replace it wholesale.
+- run_command runs a single allowlisted binary with explicit arguments — there is no shell, so no pipes, redirects, or wildcards. The working directory is the sandbox root.
+- After making changes, verify them (run the project's checks, re-read the edited region) before declaring success.
+- If a tool call fails, read the error, adjust, and retry; do not repeat the identical call.
+- Be concise in explanations and thorough in verification. Report what you did, what you checked, and anything you could not do.`
 
 const noToolsSystemPrompt: string = "You are a helpful assistant. No tools are connected in this session — answer directly from your knowledge. If the user asks for file or shell operations, explain that no tools are wired up instead of claiming you can do them."
+
+# maxParallelTools bounds how many tool calls from one round run at once.
+const maxParallelTools: int = 8
+
+# keepToolResults is how many recent tool results keep their full content
+# when a long conversation is compacted before the next request.
+const keepToolResults: int = 6
 
 type Agent
     Bridge: reference Bridge
     Config: Config
     SystemPrompt: string
     MaxRounds: int
+    Temperature: float64
+    RequestTimeout: time.Duration
+    # ResultLimit caps the characters of any tool result sent to the model.
+    ResultLimit: int
+    # ParallelTools runs a round's tool calls concurrently. Turn it off
+    # when an approval gate may prompt — concurrent prompts would collide.
+    ParallelTools: bool
+    # Verbose logs per-round request metadata to stderr.
+    Verbose: bool
     OnText: func(string)
     OnThinking: func(string)
-    OnToolCall: func(string, string)
-    OnToolResult: func(string, string)
+    # OnToolCallStart fires the moment the model begins emitting a tool
+    # call (before its arguments are complete) — live feedback on slow models.
+    OnToolCallStart: func(string)
+    OnToolCall: func(string, string, string)
+    # OnToolResult receives the clipped result the model will see.
+    OnToolResult: func(string, string, string)
 
 type RunResult
     Content: string
     Messages: list of chat.Message
     Rounds: int
+    # Stop is one of the Stop* constants.
+    Stop: string
+    # Partial holds text streamed before an error or interruption.
+    Partial: string
+    Usage: chat.Usage
+    Elapsed: time.Duration
 
-func runAgent(ctx: context.Context, a: reference Agent, userPrompt: string, history: list of chat.Message) (reference RunResult, error)
+func runAgent(callCtx: context.Context, a: reference Agent, userPrompt: string, history: list of chat.Message) (reference RunResult, error)
     maxRounds := a.MaxRounds
     if maxRounds equals 0
-        # Safety bound on tool-loop iterations — prevents runaway models that keep
-        # calling tools without producing a final answer. 15 is generous for typical
-        # multi-step tasks and small enough to surface obvious loops quickly.
-        maxRounds = 15
+        maxRounds = defaultMaxRounds
 
-    messages := initMessages(a, userPrompt, history)
+    started := time.Now()
+    messages := compactHistory(initMessages(a, userPrompt, history), keepToolResults)
     tools := bridgeTools(a.Bridge)
+    total := chat.Usage{}
 
     for round from 0 to maxRounds
-        client := buildLLMClient(ctx, a, messages, tools)
+        client := buildLLMClient(callCtx, a, messages, tools)
         events, collect := chat.SendStream(client)
 
+        roundText := ""
         for evt in events
             if evt is llm.ThinkingDelta as t
                 if a.OnThinking isnt empty
                     a.OnThinking(t.Body)
             else if evt is llm.Delta as d
+                roundText = "{roundText}{d.Body}"
                 if a.OnText isnt empty
                     a.OnText(d.Body)
+            else if evt is llm.ToolCallStart as s
+                if a.OnToolCallStart isnt empty
+                    a.OnToolCallStart(s.Name)
 
         comp, sErr := collect()
         if sErr isnt empty
-            return empty, errs.Wrap(sErr, "LLM request failed (round {round})")
+            # Keep what was already streamed — Ctrl-C mid-answer must not
+            # erase the half that was written. The caller prints Partial.
+            stop := StopError
+            if callCtx.Err() isnt empty
+                stop = StopInterrupted
+            return reference of RunResult{
+                Content: roundText,
+                Messages: messages,
+                Rounds: round,
+                Stop: stop,
+                Partial: roundText,
+                Usage: total,
+                Elapsed: time.Since(started),
+            }, errs.Wrap(sErr, "LLM request failed (round {round})")
 
+        total = addUsage(total, comp.Usage)
         content := chat.GetText(comp)
+        finish := finishReason(comp)
+        if a.Verbose
+            cli.Error(color.Dim(
+                "round {round}: finish={finish} prompt_tokens={comp.Usage.PromptTokens} completion_tokens={comp.Usage.CompletionTokens} tool_calls={len(chat.GetToolCalls(comp))}",
+            ))
 
         if not chat.HasToolCalls(comp)
-            return reference of RunResult{Content: content, Messages: messages, Rounds: round + 1}, empty
+            stop := StopDone
+            if finish equals chat.FinishReasonLength.String()
+                stop = StopLength
+            # The reply joins the history so chat mode remembers it and the
+            # session file records it.
+            messages = append(messages, chat.Message{Role: "assistant", Content: content})
+            return reference of RunResult{
+                Content: content,
+                Messages: messages,
+                Rounds: round + 1,
+                Stop: stop,
+                Usage: total,
+                Elapsed: time.Since(started),
+            }, empty
 
         # Don't execute tool calls on the final round — their results could
         # never be returned to the model, so the side effects would be pure
-        # waste (and a stray `rm` still lands on disk).
+        # waste (and a stray `rm` still lands on disk). The model's own
+        # text is still returned so the user sees what it was doing. The
+        # pending tool calls are NOT recorded: an assistant message with
+        # tool_calls and no results would make the next request invalid.
         if round equals maxRounds - 1
-            return empty, error "agent hit max rounds ({maxRounds}) without completing"
+            if content isnt empty
+                messages = append(messages, chat.Message{Role: "assistant", Content: content})
+            return reference of RunResult{
+                Content: content,
+                Messages: messages,
+                Rounds: round + 1,
+                Stop: StopMaxRounds,
+                Usage: total,
+                Elapsed: time.Since(started),
+            }, empty
 
-        messages = handleToolCalls(ctx, a, messages, comp, content)
+        messages = handleToolCalls(callCtx, a, messages, comp, content)
 
-    return empty, error "agent hit max rounds ({maxRounds}) without completing"
+    return reference of RunResult{
+        Content: "",
+        Messages: messages,
+        Rounds: maxRounds,
+        Stop: StopMaxRounds,
+        Usage: total,
+        Elapsed: time.Since(started),
+    }, empty
 
 func initMessages(a: reference Agent, userPrompt: string, history: list of chat.Message) list of chat.Message
     messages := append(empty list of chat.Message, many history)
@@ -84,23 +193,51 @@ func initMessages(a: reference Agent, userPrompt: string, history: list of chat.
 
     return append(messages, chat.Message{Role: "user", Content: userPrompt})
 
+# compactHistory keeps only the most recent tool results intact. Older tool
+# messages keep their place (the API requires every tool_call to have a
+# matching result) but their content is replaced with a stub, so a long
+# chat does not re-send megabytes of stale grep output every turn.
+func compactHistory(messages: list of chat.Message, keep: int) list of chat.Message
+    toolIdx := empty list of int
+    for i, m in messages
+        if m.Role equals chat.MessageRoleTool
+            toolIdx = append(toolIdx, i)
+    if len(toolIdx) <= keep
+        return messages
+
+    cutoff := toolIdx[len(toolIdx) - keep]
+    out := slice.Clone(messages)
+    for _, i in toolIdx
+        if i < cutoff
+            if out[i].Content is string as s
+                out[i].Content = "[tool result elided ({len(s)} chars) — re-run the tool if you need it again]"
+    return out
+
 func buildLLMClient(runCtx: context.Context, a: reference Agent, messages: list of chat.Message, tools: list of chat.Tool) chat.Client
     # max_tokens comes from the provider preset or an explicit `max_tokens`
     # override — NOT a hardcoded value: Hetzner's Qwen needs a large reasoning
     # budget (131072 against a 256K context), but OpenAI/Ollama cap or reject
     # larger limits, so other presets omit the field entirely. Callers may
     # also raise/lower it per config.
+    timeout := a.RequestTimeout
+    if timeout <= 0
+        timeout = time.Duration(defaultRequestTimeoutMinutes) * time.Minute
     client := chat.New("")
         |> chat.Model(a.Config.Model)
         |> chat.BaseURL(resolveBaseURL(a.Config))
         |> chat.Path(resolveChatPath(a.Config))
         |> chat.APIKey(resolveAPIKey(a.Config))
         |> chat.Messages(messages)
-        |> chat.WithContext(ctx.WithTimeout(ctx.FromContext(runCtx), 30 * time.Minute))
+        |> chat.Retry(3, 500)
+        |> chat.WithContext(ctxpkg.WithTimeout(ctxpkg.FromContext(runCtx), timeout))
+    # Retry covers transient 429/503 from the endpoint with backoff before
+    # the user ever sees them.
 
     maxTokens := resolveMaxTokens(a.Config)
     if maxTokens > 0
         client = chat.MaxTokens(client, maxTokens)
+    if a.Temperature > 0.0
+        client = chat.Temperature(client, a.Temperature)
 
     for t in tools
         client = chat.AddTool(client, t.Function.Name, t.Function.Description, t.Function.Parameters)
@@ -110,26 +247,80 @@ func buildLLMClient(runCtx: context.Context, a: reference Agent, messages: list 
 
     return client
 
-func handleToolCalls(ctx: context.Context, a: reference Agent, messages: list of chat.Message, comp: chat.Completion, content: string) list of chat.Message
+const defaultRequestTimeoutMinutes: int = 30
+
+func handleToolCalls(callCtx: context.Context, a: reference Agent, messages: list of chat.Message, comp: chat.Completion, content: string) list of chat.Message
     toolCalls := chat.GetToolCalls(comp)
 
     messages = append(messages, chat.Message{Role: "assistant", Content: content, ToolCalls: toolCalls})
 
-    for _, tc in toolCalls
-        if a.OnToolCall isnt empty
-            a.OnToolCall(tc.Function.Name, tc.Function.Arguments)
+    # A single call, or a round that may prompt for approval, runs inline.
+    if len(toolCalls) equals 1 or not a.ParallelTools
+        for _, tc in toolCalls
+            messages = append(
+                messages,
+                chat.Message{Role: "tool", Content: executeToolCall(callCtx, a, tc), ToolCallID: tc.ID},
+            )
+        return messages
 
-        # Keep the tool's output when it fails: run_command (and MCP tools)
-        # return both a result and an error, and the result often carries the
-        # diagnostics the model needs (e.g. kukicha check exits non-zero but
-        # prints the full diagnostic list to stdout/stderr).
-        toolResult, toolErr := callBridgeTool(ctx, a.Bridge, tc.Function.Name, tc.Function.Arguments)
-        if toolErr isnt empty
-            toolResult = if toolResult isnt empty then "{toolResult}\nERROR: {toolErr}" else "ERROR: {toolErr}"
-
-        if a.OnToolResult isnt empty
-            a.OnToolResult(tc.Function.Name, strpkg.Truncate(toolResult, 500))
-
-        messages = append(messages, chat.Message{Role: "tool", Content: toolResult, ToolCallID: tc.ID})
-
+    # Independent reads in one round overlap — three read_file calls take
+    # one round-trip instead of three. Order is preserved by index.
+    runOne := func(h: ctxpkg.Handle, tc: chat.ToolCall) (string, error)
+        return executeToolCall(h.Ctx, a, tc), empty
+    results, mapErr := concurrent.MapCtxWithLimit(ctxpkg.FromContext(callCtx), toolCalls, maxParallelTools, runOne)
+    # MapCtx only errors if a task does; executeToolCall never does.
+    if mapErr isnt empty
+        return messages
+    for i, tc in toolCalls
+        messages = append(
+            messages,
+            chat.Message{Role: "tool", Content: slice.GetOr(results, i, ""), ToolCallID: tc.ID},
+        )
     return messages
+
+# executeToolCall runs one tool and returns the text the model will see.
+# Failures are folded into the result rather than returned: the model needs
+# to see the error and adjust, and run_command's output usually carries the
+# diagnostics (e.g. a compiler that exits non-zero but prints the fix).
+func executeToolCall(callCtx: context.Context, a: reference Agent, tc: chat.ToolCall) string
+    if a.OnToolCall isnt empty
+        a.OnToolCall(tc.ID, tc.Function.Name, tc.Function.Arguments)
+
+    toolResult, toolErr := callBridgeTool(callCtx, a.Bridge, tc.Function.Name, tc.Function.Arguments)
+    if toolErr isnt empty
+        toolResult = if toolResult isnt empty then "{toolResult}\nERROR: {toolErr}" else "ERROR: {toolErr}"
+    toolResult = clipResult(toolResult, a.ResultLimit)
+
+    if a.OnToolResult isnt empty
+        a.OnToolResult(tc.ID, tc.Function.Name, toolResult)
+
+    return toolResult
+
+# clipResult bounds a tool result before it enters the context window. The
+# note tells the model how to get a smaller slice instead of retrying blind.
+func clipResult(s: string, maxChars: int) string
+    if maxChars <= 0 or len(s) <= maxChars
+        return s
+    head := s[:maxChars]
+    # Back off to a rune boundary so we don't split a multi-byte character:
+    # drop trailing continuation bytes, then the now-dangling lead byte.
+    for head isnt empty
+        last := head[len(head) - 1] as byte
+        if last < 0x80
+            break
+        head = head[:len(head) - 1]
+        if last >= 0xC0
+            break
+    return "{head}\n\n[truncated: {len(s) - len(head)} more characters — use head/tail, a narrower pattern, or read_file offset/limit]"
+
+func finishReason(comp: chat.Completion) string
+    if comp.Choices is empty
+        return ""
+    return comp.Choices[0].FinishReason.String()
+
+func addUsage(total: chat.Usage, u: chat.Usage) chat.Usage
+    return chat.Usage{
+        PromptTokens: total.PromptTokens + u.PromptTokens,
+        CompletionTokens: total.CompletionTokens + u.CompletionTokens,
+        TotalTokens: total.TotalTokens + u.TotalTokens,
+    }

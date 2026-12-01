@@ -1,55 +1,31 @@
 # TODO
 
-## Resource and Prompt Bridge
+## Done recently
 
-The bridge currently surfaces only **tools** from connected MCP servers. Servers
-can also expose **resources** (documents, configs, entity data) and **prompts**
-(reusable instruction templates) that owui ignores entirely.
+- Real CLI plumbing (`--help`, `--version`, subcommands, usage errors, exit codes).
+- `edit_file`, line-limited `read_file`, binary refusal, capped search results, `.gitignore`-aware grep.
+- Timeouts on MCP connects, MCP tool calls, and `run_command`; output caps on commands and tool results.
+- Approval gate (`--ask` / `--yolo` / `approval` config), `shellguard` subcommand policy.
+- Sessions (`--continue` / `--resume`), `--json` JSONL events, usage footers, Ctrl-C handling.
+- MCP resources (`read_resource`) and prompts (`owui prompts`, `owui prompt <name>`).
+- Project config (`./owui.json`), `@file` prompt references, AGENTS.md walk-up to the git root.
 
-### What to add
+## Next
 
-**`bridge.kuki`**
+### Agent quality
+- **Context budget accounting.** Track prompt size per round (from `usage.prompt_tokens`) and compact *before* sending when the next request would approach the model's context window, instead of only eliding old tool results by count.
+- **Streaming tool-call arguments.** Surface `llm.ToolCallArgs` deltas so long argument streams (big `write_file` payloads) show progress instead of a stalled `-> name` line.
+- **Finish-reason awareness for reasoning models.** When `stop=length` on a thinking model, offer a one-key "continue" that re-sends with a larger budget.
+- **Typed tool errors.** Return `{error, kind}` to the model for `denied`/`timeout`/`not-found` so it can branch without parsing prose.
 
-- Extend `BridgeServer` with `Resources list of mcp.ClientResource` and
-  `Prompts list of mcp.ClientPrompt`.
-- In `connectBridges`, after `mcp.ListTools`, also call `mcp.ListResources` and
-  `mcp.ListPrompts` (both are allowed to fail silently — not all servers expose
-  them).
-- Add `callBridgeResource(ctx, b, uri) (string, error)` using `mcp.ReadResource`
-  — mirrors `callBridgeTool` but dispatches by URI to the server that owns it.
+### Integrations
+- **Hooks.** `PreToolCall` / `PostToolCall` user hooks (command lines in config) so a repo can lint after every `edit_file` or block writes to protected paths.
+- **Multimodal input.** `chat.Message.Content` is `any`; accept `@image.png` as an image content block for vision-capable models.
+- **ACP / agentevent output.** Emit `stdlib/agentevent`-shaped events (goose / claude-code / opencode) in addition to the native JSONL so existing dashboards can consume owui runs.
+- **Prompts as slash commands.** `/prompt <server>_<name>` inside chat to run an MCP prompt template mid-conversation.
 
-**`agent.kuki`**
-
-- Build a resource index string from discovered resources and inject it into the
-  system prompt so the LLM knows what it can read passively.
-- Register a synthetic `read_resource` tool (schema: `{uri: string}`) that calls
-  `callBridgeResource` — this lets the model fetch resource content mid-turn
-  without needing a special code path in `runAgent`.
-
-**`main.kuki`** (optional)
-
-- Add a `resources` subcommand that lists discovered resources across all
-  connected servers, similar to the existing `tools` subcommand.
-- Add a `prompts` subcommand for browsing available prompt templates.
-
-### Relevant stdlib functions
-
-```kukicha
-# Discovery (call at connect time, inside connectBridges)
-resources := mcp.ListResources(ctx, session) onerr continue
-prompts   := mcp.ListPrompts(ctx, session)   onerr continue
-
-# Reading (call at dispatch time, inside callBridgeResource)
-result := mcp.ReadResource(ctx, session, uri) onerr return "", error "{error}"
-text   := result.Text
-```
-
-### Notes
-
-- `mcp.ClientResource` has fields `URI`, `Name`, `Description`, `MIMEType`.
-- `mcp.ClientPrompt` has fields `Name`, `Description`, and `Arguments`.
-- `mcp.ReadResource` returns a `*mcp.ReadResourceResult` with a `Text` field
-  (same shape as `CallTool` result).
-- URI-to-server routing follows the same prefix/exact-match pattern as the
-  tool `ToolMap` — build a `ResourceMap map of string to string` keyed by URI,
-  value = server name.
+### Polish
+- Readline history (↑/↓) and multi-line input in chat — needs a line editor beyond `input.ReadLine`.
+- Markdown rendering of model output in the terminal (glow-style) when stdout is a TTY.
+- `--dry-run` for `run_command`: print what would execute without running it.
+- Fuzzy model picker in `owui configure` (search `owui models` output).

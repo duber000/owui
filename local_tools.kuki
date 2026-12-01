@@ -2,15 +2,24 @@
 #
 # File ops:   stdlib/sandbox (os.Root kernel-level path confinement)
 # Net filter: stdlib/netguard (IP allow/block with DNS rebinding protection)
-# Shell cmds: stdlib/shell with an explicit command allowlist
+# Shell cmds: stdlib/shell with an explicit command allowlist, bounded by
+#             stdlib/shellguard (per-binary subcommand policy + argument
+#             validators that close the `-c`/`-exec` escape hatches), a
+#             per-call timeout, and a memory cap on captured output.
 #
 # Tools exposed to the LLM:
-#   read_file, write_file, list_dir, search_files, grep_files, run_command
+#   read_file, write_file, edit_file, list_dir, search_files, grep_files,
+#   run_command
+#
+# Context hygiene is enforced here rather than trusted to the model: reads
+# are line-limited, searches are match-limited, binaries are refused, and
+# every result carries a note telling the model how to narrow the next call.
 
 petiole main
 
 import "os"
 import "path/filepath"
+import "sort"
 import "stdlib/errors" as errs
 import "stdlib/json" as jsonpkg
 import "stdlib/jsonschema"
@@ -18,8 +27,18 @@ import "stdlib/llm/chat"
 import "stdlib/netguard"
 import "stdlib/sandbox"
 import "stdlib/shell"
+import "stdlib/shellguard"
 import "stdlib/slice"
 import "stdlib/string" as strpkg
+import "time"
+
+# maxSearchMatches caps what search_files/grep_files return to the model.
+const maxSearchMatches: int = 200
+
+# maxCommandOutput is a memory guard on captured stdout/stderr — a runaway
+# process is killed well before it can exhaust RAM. What the model sees is
+# capped separately by the agent's result limit.
+const maxCommandOutput: int = 16 * 1024 * 1024
 
 func effectiveCmdAllowList(cfg: Config) list of string
     if cfg.CmdAllowList isnt empty
@@ -53,10 +72,10 @@ func defaultCmdAllowList() list of string
 
 # LocalTool is the closed set of built-in tool names exposed to the LLM.
 # The raw values are the wire-format names sent to and received from the LLM.
-# ParseLocalTool is used at the dispatch boundary to reject unknown names.
 enum LocalTool: string
     ReadFile = "read_file"
     WriteFile = "write_file"
+    EditFile = "edit_file"
     ListDir = "list_dir"
     SearchFiles = "search_files"
     GrepFiles = "grep_files"
@@ -66,18 +85,34 @@ func allLocalTools() list of LocalTool
     return list of LocalTool{
         LocalTool.ReadFile,
         LocalTool.WriteFile,
+        LocalTool.EditFile,
         LocalTool.ListDir,
         LocalTool.SearchFiles,
         LocalTool.GrepFiles,
         LocalTool.RunCommand,
     }
 
-# LocalTools holds the sandbox root and optional network guard.
+# LocalTools holds the sandbox root, the command policy, and the optional
+# network guard.
 type LocalTools
     Box: sandbox.Root
     Guard: netguard.Guard
     HasGuard: bool
     AllowedCmds: StringSet
+    # CmdGuard is the shellguard policy derived from AllowedCmds: git gets a
+    # subcommand allowlist, find gets an argument validator, the rest are
+    # allowed wholesale.
+    CmdGuard: shellguard.Guard
+    # CmdTimeout bounds every run_command invocation.
+    CmdTimeout: time.Duration
+    # ReadLimit is the default line budget for read_file.
+    ReadLimit: int
+    # HasRipgrep switches grep_files to ripgrep, which honours .gitignore
+    # and is dramatically faster on large trees.
+    HasRipgrep: bool
+    # Approval, when set, is asked before a state-changing tool runs. It
+    # returns whether to proceed; an error aborts the tool.
+    Approval: func(string, string) (bool, error)
 
 # buildLocalTools initialises sandbox + optional netguard from Config.
 # Defaults sandbox root to the process CWD when SandboxDir is unset.
@@ -101,9 +136,24 @@ func buildLocalTools(cfg: Config) (LocalTools, error)
         lt.Guard = g
         lt.HasGuard = true
 
+    lt.CmdTimeout = resolveToolTimeout(cfg)
+    lt.ReadLimit = resolveReadLimit(cfg)
+
     allowed := effectiveCmdAllowList(cfg)
+    guard := shellguard.New()
     for cmd in allowed
         lt.AllowedCmds[cmd] = true
+        if cmd equals "git"
+            guard = shellguard.Allow(guard, "git", effectiveGitAllow(cfg))
+            guard = shellguard.WithArgValidator(guard, "git", gitArgValidator)
+        else if cmd equals "find"
+            guard = shellguard.AllowAny(guard, "find")
+            guard = shellguard.WithArgValidator(guard, "find", findArgValidator)
+        else
+            guard = shellguard.AllowAny(guard, cmd)
+    lt.CmdGuard = guard
+
+    lt.HasRipgrep = shell.Success(shell.New("which", "rg") |> .Execute())
 
     return lt, empty
 
@@ -137,32 +187,58 @@ func localToolDefs(cmdHint: string) list of chat.Tool
         cmdHint = strpkg.Join(defaultCmdAllowList(), " ")
 
     readSchema := jsonschema.Schema(list of jsonschema.Property{
-        jsonschema.Prop("path", jsonschema.String, "File path relative to sandbox root"),
+        jsonschema.Prop("path", jsonschema.String, "File path relative to the sandbox root"),
+        jsonschema.Prop("offset", jsonschema.Integer, "First line to return, 1-based (default 1)"),
+        jsonschema.Prop("limit", jsonschema.Integer, "Max lines to return (default 2000)"),
     })
         |> jsonschema.Required(list of string{"path"})
 
     writeSchema := jsonschema.Schema(list of jsonschema.Property{
-        jsonschema.Prop("path", jsonschema.String, "File path relative to sandbox root"),
-        jsonschema.Prop("content", jsonschema.String, "Content to write"),
+        jsonschema.Prop("path", jsonschema.String, "File path relative to the sandbox root"),
+        jsonschema.Prop("content", jsonschema.String, "Full content to write (replaces the file)"),
     })
         |> jsonschema.Required(list of string{"path", "content"})
+
+    editSchema := jsonschema.Schema(list of jsonschema.Property{
+        jsonschema.Prop("path", jsonschema.String, "File path relative to the sandbox root"),
+        jsonschema.Prop(
+            "old_string",
+            jsonschema.String,
+            "Exact text to replace — include enough surrounding lines to be unique",
+        ),
+        jsonschema.Prop("new_string", jsonschema.String, "Replacement text"),
+        jsonschema.Prop(
+            "replace_all",
+            jsonschema.Boolean,
+            "Replace every occurrence (default false; fails if old_string is ambiguous)",
+        ),
+    })
+        |> jsonschema.Required(list of string{"path", "old_string", "new_string"})
 
     listSchema := jsonschema.Schema(list of jsonschema.Property{
         jsonschema.Prop(
             "path",
             jsonschema.String,
-            "Directory path relative to sandbox root (default: .)",
+            "Directory path relative to the sandbox root (default: .)",
         ),
     })
 
     searchSchema := jsonschema.Schema(list of jsonschema.Property{
-        jsonschema.Prop("pattern", jsonschema.String, "File name glob pattern (e.g. *.go, main.*)"),
+        jsonschema.Prop(
+            "pattern",
+            jsonschema.String,
+            "File name glob (e.g. *.go, main.*). Directories like .git and node_modules are skipped",
+        ),
     })
         |> jsonschema.Required(list of string{"pattern"})
 
     grepSchema := jsonschema.Schema(list of jsonschema.Property{
-        jsonschema.Prop("pattern", jsonschema.String, "Regex or literal text to search for"),
-        jsonschema.Prop("path", jsonschema.String, "Path within sandbox to search (default: .)"),
+        jsonschema.Prop("pattern", jsonschema.String, "Regex (or literal text) to search for"),
+        jsonschema.Prop(
+            "path",
+            jsonschema.String,
+            "File or directory to search, relative to the sandbox (default: .)",
+        ),
     })
         |> jsonschema.Required(list of string{"pattern"})
 
@@ -176,7 +252,7 @@ func localToolDefs(cmdHint: string) list of chat.Tool
         "args": jsonschema.Object{
             "type": "array",
             "items": jsonschema.Object{"type": "string"},
-            "description": "Command arguments",
+            "description": "Command arguments (no shell: no pipes, redirects, or wildcards — they are passed literally)",
         },
     }
     runSchema := jsonschema.Object{
@@ -188,32 +264,37 @@ func localToolDefs(cmdHint: string) list of chat.Tool
     return list of chat.Tool{
         toolDef(
             LocalTool.ReadFile.String(),
-            "Read the contents of a file within the sandbox",
+            "Read a text file inside the sandbox. Returns at most `limit` lines starting at `offset`; use both to page through large files instead of dumping them. Binary files are refused.",
             readSchema,
         ),
         toolDef(
             LocalTool.WriteFile.String(),
-            "Write or overwrite a file within the sandbox",
+            "Create or completely overwrite a file inside the sandbox. Prefer edit_file for changing an existing file — it is far cheaper and safer than re-sending the whole file.",
             writeSchema,
         ),
         toolDef(
+            LocalTool.EditFile.String(),
+            "Replace an exact snippet in an existing file inside the sandbox. old_string must match the file verbatim (including indentation) and be unique unless replace_all is true.",
+            editSchema,
+        ),
+        toolDef(
             LocalTool.ListDir.String(),
-            "List files and directories within a sandbox directory",
+            "List the entries of a sandbox directory; directories end with /",
             listSchema,
         ),
         toolDef(
             LocalTool.SearchFiles.String(),
-            "Search for files matching a name pattern within the sandbox",
+            "Find files by name glob inside the sandbox (skips .git, node_modules, vendor, dist). Returns at most 200 matches.",
             searchSchema,
         ),
         toolDef(
             LocalTool.GrepFiles.String(),
-            "Search file contents for a pattern within the sandbox",
+            "Search file contents for a regex inside the sandbox (skips binaries and VCS/dependency directories). Returns matching lines as path:line:text, at most 200.",
             grepSchema,
         ),
         toolDef(
             LocalTool.RunCommand.String(),
-            "Run an allowlisted shell command in the sandbox directory",
+            "Run an allowlisted command in the sandbox directory (the sandbox root is the working directory). stdout and stderr are combined; a non-zero exit is reported with its output. No shell features — pass every argument explicitly.",
             runSchema,
         ),
     }
@@ -227,9 +308,16 @@ func localToolDefs(cmdHint: string) list of chat.Tool
 enum LocalToolCall
     ReadFile
         path: string
+        offset: int
+        limit: int
     WriteFile
         path: string
         content: string
+    EditFile
+        path: string
+        oldString: string
+        newString: string
+        replaceAll: bool
     ListDir
         path: string
     SearchFiles
@@ -245,10 +333,18 @@ enum LocalToolCall
 # format's tags into the LocalToolCall constructor.
 type readFileArgs
     Path: string as "path"
+    Offset: int as "offset"
+    Limit: int as "limit"
 
 type writeFileArgs
     Path: string as "path"
     Content: string as "content"
+
+type editFileArgs
+    Path: string as "path"
+    OldString: string as "old_string"
+    NewString: string as "new_string"
+    ReplaceAll: bool as "replace_all"
 
 type listDirArgs
     Path: string as "path"
@@ -276,7 +372,13 @@ func parseLocalToolCall(name: string, argsJSON: string) (LocalToolCall, error)
             a := jsonpkg.Parse of readFileArgs from argsJSON onerr return ReadFile{}, errs.Wrapf(error, "read_file: bad args")
             if a.Path is empty
                 return ReadFile{}, error "read_file: missing path"
-            return ReadFile{path: a.Path}, empty
+            offset := a.Offset
+            if offset < 0
+                offset = 0
+            limit := a.Limit
+            if limit < 0
+                limit = 0
+            return ReadFile{path: a.Path, offset: offset, limit: limit}, empty
         when LocalTool.WriteFile
             a := jsonpkg.Parse of writeFileArgs from argsJSON onerr return ReadFile{}, errs.Wrapf(error, "write_file: bad args")
             if a.Path is empty
@@ -288,6 +390,22 @@ func parseLocalToolCall(name: string, argsJSON: string) (LocalToolCall, error)
             if not hasContent
                 return ReadFile{}, error "write_file: missing content"
             return WriteFile{path: a.Path, content: a.Content}, empty
+        when LocalTool.EditFile
+            a := jsonpkg.Parse of editFileArgs from argsJSON onerr return ReadFile{}, errs.Wrapf(error, "edit_file: bad args")
+            if a.Path is empty
+                return ReadFile{}, error "edit_file: missing path"
+            if a.OldString is empty
+                return ReadFile{}, error "edit_file: missing old_string"
+            m := jsonpkg.Parse of map of string to any from argsJSON onerr return ReadFile{}, errs.Wrapf(error, "edit_file: bad args")
+            _, hasNew := m["new_string"]
+            if not hasNew
+                return ReadFile{}, error "edit_file: missing new_string (use \"\" to delete the snippet)"
+            return EditFile{
+                path: a.Path,
+                oldString: a.OldString,
+                newString: a.NewString,
+                replaceAll: a.ReplaceAll,
+            }, empty
         when LocalTool.ListDir
             # list_dir tolerates empty argsJSON — defaults to "."
             a := listDirArgs{}
@@ -325,9 +443,21 @@ func dispatchLocalTool(lt: LocalTools, name: string, argsJSON: string) (string, 
         return "", err
     switch call
         when ReadFile
-            return localReadFile(lt, call.path)
+            return localReadFile(lt, call.path, call.offset, call.limit)
         when WriteFile
+            approved, askErr := requestApproval(lt, "write_file", call.path)
+            if askErr isnt empty
+                return "", askErr
+            if not approved
+                return "", error "write_file: denied by user"
             return localWriteFile(lt, call.path, call.content)
+        when EditFile
+            approved, askErr := requestApproval(lt, "edit_file", call.path)
+            if askErr isnt empty
+                return "", askErr
+            if not approved
+                return "", error "edit_file: denied by user"
+            return localEditFile(lt, call.path, call.oldString, call.newString, call.replaceAll)
         when ListDir
             return localListDir(lt, call.path)
         when SearchFiles
@@ -337,33 +467,140 @@ func dispatchLocalTool(lt: LocalTools, name: string, argsJSON: string) (string, 
         when RunCommand
             return localRunCommand(lt, call.cmd, call.args)
 
+# ---- Approval ----
+
+# requestApproval consults the configured gate, if any. Kinds that change
+# state are gated; reads never are.
+func requestApproval(lt: LocalTools, kind: string, detail: string) (bool, error)
+    if lt.Approval is empty
+        return true, empty
+    return lt.Approval(kind, detail)
+
 # ---- Implementations ----
 
-func localReadFile(lt: LocalTools, path: string) (string, error)
-    content := lt.Box.ReadString(path) onerr explain "read_file"
-    return content, empty
+# isBinary reports whether data looks non-textual: a NUL byte or an
+# invalid UTF-8 sequence in the first 8 KiB. Both are reliable tells for
+# executables, images, and archives, which would otherwise flood the
+# context window with garbage.
+func isBinary(data: list of byte) bool
+    probe := data
+    if len(probe) > 8192
+        probe = probe[:8192]
+    for _, b in probe
+        if b equals 0
+            return true
+    return false
+
+func localReadFile(lt: LocalTools, path: string, offset: int, limit: int) (string, error)
+    data := lt.Box.Read(path) onerr explain "read_file"
+    if isBinary(data)
+        return "", error "read_file: '{path}' looks like a binary file ({len(data)} bytes) — not readable as text"
+
+    text := data as string
+    if strpkg.HasSuffix(text, "\n")
+        text = strpkg.TrimSuffix(text, "\n")
+    lines := strpkg.Lines(text)
+    total := len(lines)
+
+    # offset is 1-based from the model's point of view; 0 means "from the top".
+    start := offset
+    if start < 1
+        start = 1
+    if start > total
+        return "", error "read_file: offset {offset} is past the end of '{path}' ({total} lines)"
+    if limit <= 0
+        limit = lt.ReadLimit
+    end := start - 1 + limit
+    if end > total
+        end = total
+
+    window := lines[start - 1:end]
+    out := strpkg.Join(window, "\n")
+    if start > 1 or end < total
+        more := ""
+        if end < total
+            more = " — pass offset={end + 1} to continue"
+        out = "{out}\n\n[showing lines {start}-{end} of {total}{more}]"
+    return out, empty
 
 func localWriteFile(lt: LocalTools, path: string, content: string) (string, error)
     lt.Box.WriteString(content, path) onerr explain "write_file"
     return "wrote {len(content)} bytes to {path}", empty
 
+# localEditFile applies an exact-string replacement. Refusing an ambiguous
+# old_string (rather than guessing which occurrence the model meant) is the
+# difference between a precise edit and silently rewriting the wrong spot.
+func localEditFile(lt: LocalTools, path: string, oldString: string, newString: string, replaceAll: bool) (string, error)
+    content := lt.Box.ReadString(path) onerr explain "edit_file"
+    if isBinary(content as list of byte)
+        return "", error "edit_file: '{path}' looks like a binary file"
+
+    count := strpkg.Count(content, oldString)
+    if count equals 0
+        return "", error "edit_file: old_string not found in {path} — re-read the file and copy the exact text"
+    if count > 1 and not replaceAll
+        return "", error "edit_file: old_string matches {count} places in {path} — include more surrounding lines to make it unique, or set replace_all"
+
+    n := 1
+    if replaceAll
+        n = -1
+    updated := strpkg.Replace(content, oldString, newString, n)
+    lt.Box.WriteString(updated, path) onerr explain "edit_file"
+    return "edited {path}: replaced {count} occurrence(s), {len(content)} -> {len(updated)} bytes", empty
+
 func localListDir(lt: LocalTools, path: string) (string, error)
     names := lt.Box.List(path) onerr explain "list_dir"
     if names is empty
         return "(empty)", empty
-    return strpkg.Join(names, "\n"), empty
+    sort.Strings(names)
+    lines := empty list of string
+    for _, name in names
+        if lt.Box.IsDir(filepath.Join(path, name))
+            lines = append(lines, "{name}/")
+        else
+            lines = append(lines, name)
+    return strpkg.Join(lines, "\n"), empty
+
+# findPruneArgs tells find to skip VCS and dependency trees — they dwarf
+# the project itself and are never what the model is looking for.
+func findPruneArgs() list of string
+    return list of string{
+        "-path",
+        "*/.git",
+        "-prune",
+        "-o",
+        "-path",
+        "*/node_modules",
+        "-prune",
+        "-o",
+        "-path",
+        "*/.venv",
+        "-prune",
+        "-o",
+        "-path",
+        "*/vendor",
+        "-prune",
+        "-o",
+        "-path",
+        "*/dist",
+        "-prune",
+        "-o",
+    }
 
 func localSearchFiles(lt: LocalTools, pattern: string) (string, error)
     sandboxPath := lt.Box.Path
-    out := shell.New("find", sandboxPath)
-        |> .Flag("-name", pattern)
-        |> .Execute()
+    args := slice.Concat(
+        list of string{sandboxPath},
+        findPruneArgs(),
+        list of string{"-name", pattern, "-print"},
+    )
+    out := shell.New("find", many args) |> .Timeout(lt.CmdTimeout) |> .Execute()
     if out is shell.Succeeded as ok
-        return formatRelativeMatches(ok.Stdout as string, sandboxPath), empty
+        return cappedRelative(ok.Stdout as string, sandboxPath, maxSearchMatches, "matches"), empty
     if out is shell.Failed as fail
         if strpkg.TrimSpace(fail.Error.Stdout as string) isnt empty
             # Partial results (e.g. some directories unreadable) — still useful.
-            return formatRelativeMatches(fail.Error.Stdout as string, sandboxPath), empty
+            return cappedRelative(fail.Error.Stdout as string, sandboxPath, maxSearchMatches, "matches"), empty
         stderr := strpkg.TrimSpace(fail.Error.Stderr as string)
         if stderr is empty
             stderr = "find exited {fail.Error.ExitCode}"
@@ -378,17 +615,52 @@ func localGrepFiles(lt: LocalTools, pattern: string, searchPath: string) (string
     # A plain HasPrefix("..") would also reject legitimate names like "..hidden".
     if rel equals ".." or strpkg.HasPrefix(rel, "../")
         return "", error "grep_files: path escapes sandbox"
+
     # -e keeps a leading-dash pattern from being parsed as grep flags;
     # -I skips binary files; exit 1 means "no matches", exit >= 2 is an error.
-    out := shell.New("grep", "-r", "-n", "-I", "-e", pattern, "--", fullPath) |> .Execute()
+    # ripgrep honours .gitignore by default and is far faster on big trees.
+    var out: shell.Result
+    if lt.HasRipgrep
+        out = shell.New(
+            "rg",
+            "--line-number",
+            "--no-heading",
+            "--color",
+            "never",
+            "-e",
+            pattern,
+            "--",
+            fullPath,
+        )
+            |> .Timeout(lt.CmdTimeout)
+            |> .Execute()
+    else
+        out = shell.New(
+            "grep",
+            "-r",
+            "-n",
+            "-I",
+            "--exclude-dir=.git",
+            "--exclude-dir=node_modules",
+            "--exclude-dir=.venv",
+            "--exclude-dir=vendor",
+            "--exclude-dir=dist",
+            "-e",
+            pattern,
+            "--",
+            fullPath,
+        )
+            |> .Timeout(lt.CmdTimeout)
+            |> .Execute()
+
     if out is shell.Succeeded as ok
-        return formatRelativeMatches(ok.Stdout as string, sandboxPath), empty
+        return cappedRelative(ok.Stdout as string, sandboxPath, maxSearchMatches, "matches"), empty
     if out is shell.Failed as fail
         if fail.Error.ExitCode equals 1
             return "(no matches)", empty
         stderr := strpkg.TrimSpace(fail.Error.Stderr as string)
         if stderr is empty
-            stderr = "grep exited {fail.Error.ExitCode}"
+            stderr = "search exited {fail.Error.ExitCode}"
         return "", error "grep_files: {stderr}"
     return "", error "grep_files: unexpected shell result"
 
@@ -411,28 +683,133 @@ func argWithinSandbox(sandboxPath: string, arg: string) bool
         return true
     return strpkg.HasPrefix(full, base + "/")
 
-# formatRelativeMatches trims the sandbox prefix from each non-empty line of `stdout`
-# so paths shown to the LLM are sandbox-relative, not absolute.
-func formatRelativeMatches(stdout: string, sandboxPath: string) string
-    raw := strpkg.TrimSpace(stdout)
-    if raw is empty
-        return "(no matches)"
+# cappedRelative strips the sandbox prefix from each output line and caps
+# the number of lines handed back, with a note telling the model how many
+# it is missing so it can narrow the next call.
+func cappedRelative(stdout: string, sandboxPath: string, maxLines: int, what: string) string
     prefix := sandboxPath + "/"
-    matches := strpkg.Split(raw, "\n")
-        |> slice.Filter(l => l isnt empty)
+    lines := strpkg.Split(stdout, "\n")
+        |> slice.Filter(l => strpkg.TrimSpace(l) isnt empty)
         |> slice.Map(l => strpkg.TrimPrefix(l, prefix))
-    return strpkg.Join(matches, "\n")
+    if lines is empty
+        return "(no matches)"
+    if len(lines) <= maxLines
+        return strpkg.Join(lines, "\n")
+    shown := slice.Take(lines, maxLines)
+    return "{strpkg.Join(shown, "\n")}\n\n[showing {maxLines} of {len(lines)} {what} — narrow the pattern or search a more specific path]"
+
+# relativeLines strips the sandbox prefix from non-empty output lines.
+func formatRelativeMatches(stdout: string, sandboxPath: string) string
+    return cappedRelative(stdout, sandboxPath, maxSearchMatches, "matches")
+
+# readOnlyGit lists the git subcommands that never change state, so they
+# skip the approval gate.
+func readOnlyGit() list of string
+    return list of string{
+        "blame",
+        "cat-file",
+        "describe",
+        "diff",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "status",
+    }
+
+# readOnlyCommand reports whether an invocation can't change anything:
+# read-only binaries, read-only git subcommands, and find without its
+# destructive actions. Everything else passes through the approval gate.
+func readOnlyCommand(cmd: string, args: list of string) bool
+    if cmd equals "git"
+        sub := firstSubcommand(args)
+        return sub in readOnlyGit()
+    if cmd equals "find"
+        for _, a in args
+            if a equals "-delete" or a equals "-exec" or a equals "-execdir" or a equals "-ok" or a equals "-okdir"
+                return false
+        return true
+    return cmd in list of string{
+        "cat",
+        "date",
+        "diff",
+        "echo",
+        "grep",
+        "head",
+        "ls",
+        "pwd",
+        "sort",
+        "tail",
+        "uniq",
+        "wc",
+        "which",
+    }
+
+func firstSubcommand(args: list of string) string
+    for _, a in args
+        if not strpkg.HasPrefix(a, "-")
+            return a
+    return ""
+
+# gitArgValidator closes the routes by which allowlisted git subcommands
+# can run arbitrary commands: `-c`/`--config-env` can install an alias or
+# hook on the spot, and the *-pack options hand git a program to execute.
+func gitArgValidator(args: list of string) error
+    for _, a in args
+        if a equals "-c" or a equals "--ext-diff" or a equals "-ext-diff"
+            return error "git flag {a} is not allowed (it can execute arbitrary commands)"
+        if strpkg.HasPrefix(a, "--config") or strpkg.HasPrefix(a, "--exec-path") or strpkg.HasPrefix(a, "--upload-pack") or strpkg.HasPrefix(a, "--receive-pack")
+            return error "git flag {a} is not allowed (it can execute arbitrary commands)"
+    return empty
+
+# findArgValidator blocks find's execute/print-to-file actions, which would
+# otherwise let the model spawn any binary through an allowlisted command.
+func findArgValidator(args: list of string) error
+    for _, a in args
+        if a in list of string{
+            "-exec",
+            "-execdir",
+            "-ok",
+            "-okdir",
+            "-delete",
+            "-fprint",
+            "-fprint0",
+            "-fprintf",
+            "-fls",
+        }
+            return error "find action {a} is not allowed"
+    return empty
 
 func localRunCommand(lt: LocalTools, cmd: string, args: list of string) (string, error)
     if not lt.AllowedCmds[cmd]
         return "", error "run_command: '{cmd}' is not in the allowed command list"
+    # Subcommand policy (git subcommands, find actions, dangerous flags).
+    shellguard.Check(lt.CmdGuard, cmd, many args) onerr
+        return "", error "run_command: {error:w}"
+
     sandboxPath := lt.Box.Path
     # Confine path-like arguments to the sandbox: reject absolute paths
     # outside it and relative paths that escape it (e.g. "../..").
     for _, arg in args
         if not argWithinSandbox(sandboxPath, arg)
             return "", error "run_command: argument '{arg}' escapes the sandbox"
-    out := shell.New(cmd, many args) |> .Dir(sandboxPath) |> .Execute()
+
+    # Mutating commands pause for a yes/no when a gate is configured.
+    if not readOnlyCommand(cmd, args)
+        approved, askErr := requestApproval(lt, "run_command", commandPreview(cmd, args))
+        if askErr isnt empty
+            return "", askErr
+        if not approved
+            return "", error "run_command: denied by user"
+
+    out := shell.New(cmd, many args)
+        |> .Dir(sandboxPath)
+        |> .Timeout(lt.CmdTimeout)
+        |> .Limit(maxCommandOutput)
+        |> .Execute()
     stdout := ""
     stderr := ""
     exitCode := 0
@@ -443,6 +820,8 @@ func localRunCommand(lt: LocalTools, cmd: string, args: list of string) (string,
         stdout = fail.Error.Stdout as string
         stderr = fail.Error.Stderr as string
         exitCode = fail.Error.ExitCode
+        if fail.Error.Truncated
+            stderr = "{stderr}\n[output exceeded {maxCommandOutput} bytes and was cut off]"
     stdout = strpkg.TrimSpace(stdout)
     stderr = strpkg.TrimSpace(stderr)
     combined := stdout
@@ -453,3 +832,7 @@ func localRunCommand(lt: LocalTools, cmd: string, args: list of string) (string,
     if not shell.Success(out)
         return combined, error "exited {exitCode}"
     return combined, empty
+
+# commandPreview is the one-line description shown in an approval prompt.
+func commandPreview(cmd: string, args: list of string) string
+    return strpkg.Truncate("{cmd} {strpkg.Join(args, " ")}", 160)

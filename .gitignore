@@ -3,3 +3,4 @@ llm-cli
 owui
 main.go
 .agents/skills/kukicha/SKILL.md
+*_test.go

@@ -1,5 +1,6 @@
-# Config — loads settings from file + environment variables
-# Priority: env vars > config file > provider preset > defaults
+# Config — loads settings from files + environment variables
+# Priority: env vars > ./owui.json (project) > ~/.config/owui/config.json
+#           > provider preset > defaults
 #
 # LLM endpoints are resolved through a provider preset so owui can target
 # Open WebUI, Hetzner Inference, OpenAI, Ollama, or any OpenAI-compatible
@@ -18,7 +19,9 @@ import "stdlib/errors" as errs
 import "stdlib/files"
 import "stdlib/json" as jsonpkg
 import "stdlib/string" as strpkg
+import "stdlib/term"
 import "strconv"
+import "time"
 
 type MCPServerConfig
     URL: string as "url"
@@ -37,6 +40,18 @@ enum Provider: string
     OpenAI = "openai"
     Ollama = "ollama"
     Custom = "custom"
+
+# Approval controls when the agent pauses for a yes/no before running a
+# tool that changes state (write_file, edit_file, and mutating run_command).
+enum Approval: string
+    # Auto asks only when stdin is a terminal. Headless runs (pipes, foamy)
+    # proceed without prompting since nobody could answer.
+    Auto = "auto"
+    # Ask always prompts. With no terminal attached the tool is denied and
+    # the model is told why — explicit, not a silent allow.
+    Ask = "ask"
+    # Never runs everything unconditionally.
+    Never = "never"
 
 # ProviderPreset carries the endpoint shape for one provider. Empty strings
 # mean "no preset for this field" — the caller falls back to overrides or
@@ -88,6 +103,16 @@ func providerPreset(p: Provider) ProviderPreset
             return ProviderPreset{}
     return ProviderPreset{}
 
+const defaultToolTimeout: int = 120
+
+const defaultRequestTimeout: int = 30
+
+const defaultReadLimit: int = 2000
+
+const defaultResultLimit: int = 50000
+
+const defaultMaxRounds: int = 15
+
 type Config
     # Provider selects the endpoint preset. Empty defaults to openwebui for
     # backward compatibility with existing config files.
@@ -102,6 +127,8 @@ type Config
     WebUIURL: string as "webui_url"
     WebUIAPIKey: string as "webui_api_key"
     Model: string as "model"
+    # Temperature overrides the provider default when > 0 (0 = omit).
+    Temperature: float64 as "temperature"
     MCPServers: MCPServers as "mcp_servers"
     TerminalMCPURL: string as "terminal_mcp_url"
     TerminalMCPAPIKey: string as "terminal_mcp_api_key"
@@ -113,29 +140,98 @@ type Config
     IPAllowList: list of string as "ip_allow"
     IPBlockList: list of string as "ip_block"
     CmdAllowList: list of string as "cmd_allow"
+    # GitAllowList restricts which git subcommands run_command may use.
+    GitAllowList: list of string as "git_allow"
+    # ToolTimeout bounds each tool call in seconds (0 = 120).
+    ToolTimeout: int as "tool_timeout"
+    # RequestTimeout bounds each LLM request in minutes (0 = 30).
+    RequestTimeout: int as "request_timeout"
+    # ReadLimit is the default number of lines read_file returns (0 = 2000).
+    ReadLimit: int as "read_limit"
+    # ResultLimit caps the characters of any tool result sent to the model
+    # (0 = 50000). Larger results are truncated with a note so one huge
+    # grep or cat cannot blow the context window.
+    ResultLimit: int as "result_limit"
+    # Approval selects the confirmation policy: auto | ask | never.
+    Approval: string as "approval"
+    # Quiet suppresses banners and non-fatal warnings.
+    Quiet: bool as "quiet"
+    # Verbose logs per-round request metadata to stderr.
+    Verbose: bool as "verbose"
 
 func defaultConfigPath() string
     home := os.UserHomeDir() onerr ""
     return files.Join(home, ".config", "owui", "config.json")
 
+# projectConfigPath is the per-repo config file, layered over the global one
+# so a repository can pin model/sandbox_dir/cmd_allow without touching the
+# user's global settings.
+func projectConfigPath() string
+    return "owui.json"
+
 # defaultConfig is the in-code baseline every config source is layered onto.
+# No MCP server is configured by default — MCP is opt-in, so a fresh install
+# never warns about a localhost endpoint nobody is running.
 func defaultConfig() Config
     return Config{
         Provider: Provider.OpenWebUI.String(),
-        TerminalMCPURL: "http://127.0.0.1:9000/mcp",
         Model: "llama3.1",
         BuiltInTools: true,
-        MaxToolRounds: 15,
+        MaxToolRounds: defaultMaxRounds,
         MCPServers: make(MCPServers),
         IPAllowList: empty list of string,
         IPBlockList: empty list of string,
         CmdAllowList: empty list of string,
+        GitAllowList: defaultGitAllow(),
+        ToolTimeout: defaultToolTimeout,
+        RequestTimeout: defaultRequestTimeout,
+        ReadLimit: defaultReadLimit,
+        ResultLimit: defaultResultLimit,
+        Approval: Approval.Auto.String(),
+    }
+
+# defaultGitAllow is the set of git subcommands run_command permits. Every
+# one of them can mutate the repo, so they still pass through the approval
+# gate; what stays out are the subcommands that escape the sandbox entirely
+# (config, which can install aliases/hooks; clone/fetch from arbitrary
+# URLs via -c; submodule; and the plumbing exec paths).
+func defaultGitAllow() list of string
+    return list of string{
+        "add",
+        "apply",
+        "blame",
+        "branch",
+        "checkout",
+        "cherry-pick",
+        "commit",
+        "describe",
+        "diff",
+        "fetch",
+        "grep",
+        "init",
+        "log",
+        "ls-files",
+        "merge",
+        "mv",
+        "pull",
+        "push",
+        "rebase",
+        "reset",
+        "restore",
+        "rev-parse",
+        "revert",
+        "rm",
+        "show",
+        "stash",
+        "status",
+        "switch",
+        "tag",
     }
 
 func loadConfig() (Config, error)
     cfg := defaultConfig()
 
-    # Try loading from config file
+    # Global file
     data := files.ReadStringOr(defaultConfigPath(), "") onerr ""
     if data isnt empty
         # Decode into the existing cfg rather than replacing it, so fields
@@ -143,6 +239,14 @@ func loadConfig() (Config, error)
         # being zeroed. Env vars still override on top below.
         jsonpkg.ParseInto(data, reference of cfg) onerr
             return Config{}, errs.Wrap(error, "invalid {defaultConfigPath()}")
+
+    # Project file — a repo's owui.json wins over the user's global config
+    # (the npm/cargo/claude convention), and is announced so nobody is
+    # surprised by a model or allowlist they didn't set.
+    projectData := files.ReadStringOr(projectConfigPath(), "") onerr ""
+    if projectData isnt empty
+        jsonpkg.ParseInto(projectData, reference of cfg) onerr
+            return Config{}, errs.Wrap(error, "invalid {projectConfigPath()}")
 
     if cfg.MCPServers equals empty
         cfg.MCPServers = make(MCPServers)
@@ -162,11 +266,16 @@ func loadConfig() (Config, error)
     cfg.TerminalMCPURL = envOr("OWUI_TERMINAL_MCP_URL", cfg.TerminalMCPURL)
     cfg.TerminalMCPAPIKey = envOr("OWUI_TERMINAL_MCP_API_KEY", cfg.TerminalMCPAPIKey)
     cfg.SandboxDir = envOr("OWUI_SANDBOX_DIR", cfg.SandboxDir)
-    maxTokensEnv := env.GetOr("OWUI_MAX_TOKENS", "")
-    if maxTokensEnv isnt empty
-        n := strconv.Atoi(maxTokensEnv) onerr 0
-        if n > 0
-            cfg.MaxTokens = n
+    cfg.MaxTokens = envInt("OWUI_MAX_TOKENS", cfg.MaxTokens)
+    cfg.MaxToolRounds = envInt("OWUI_MAX_ROUNDS", cfg.MaxToolRounds)
+    cfg.ToolTimeout = envInt("OWUI_TOOL_TIMEOUT", cfg.ToolTimeout)
+    cfg.RequestTimeout = envInt("OWUI_REQUEST_TIMEOUT", cfg.RequestTimeout)
+    cfg.ReadLimit = envInt("OWUI_READ_LIMIT", cfg.ReadLimit)
+    cfg.ResultLimit = envInt("OWUI_RESULT_LIMIT", cfg.ResultLimit)
+    cfg.Temperature = envFloat("OWUI_TEMPERATURE", cfg.Temperature)
+    cfg.Approval = envOr("OWUI_APPROVAL", cfg.Approval)
+    cfg.Quiet = cfg.Quiet or env.HasValue("OWUI_QUIET")
+    cfg.Verbose = cfg.Verbose or env.HasValue("OWUI_VERBOSE")
 
     if cfg.TerminalMCPURL isnt empty
         # Keep an explicit terminal disable from mcp_servers while applying
@@ -184,6 +293,28 @@ func envOr(name: string, defaultValue: string) string
         return v
     return defaultValue
 
+# envInt overrides an int setting from the environment; unset or unparsable
+# values keep the current one.
+func envInt(name: string, current: int) int
+    v := env.GetOr(name, "")
+    if v is empty
+        return current
+    n := strconv.Atoi(v) onerr
+        return current
+
+    return n
+
+# envFloat overrides a float setting from the environment; unset or
+# unparsable values keep the current one.
+func envFloat(name: string, current: float64) float64
+    v := env.GetOr(name, "")
+    if v is empty
+        return current
+    f := strconv.ParseFloat(v, 64) onerr
+        return current
+
+    return f
+
 # resolveProvider parses cfg.Provider. A bad value falls back to OpenWebUI
 # with a warning — a typo shouldn't silently point the agent somewhere
 # unexpected without saying so.
@@ -191,12 +322,26 @@ func resolveProvider(cfg: Config) Provider
     if cfg.Provider is empty
         return Provider.OpenWebUI
     p := ParseProvider(cfg.Provider) onerr
-        cli.Error(
-            color.Dim("warning: unknown provider '{cfg.Provider}' — falling back to openwebui"),
-        )
+        if not cfg.Quiet
+            cli.Error(
+                color.Dim("warning: unknown provider '{cfg.Provider}' — falling back to openwebui"),
+            )
         return Provider.OpenWebUI
 
     return p
+
+# resolveApproval parses cfg.Approval, falling back to Auto on a bad value.
+func resolveApproval(cfg: Config) Approval
+    if cfg.Approval is empty
+        return Approval.Auto
+    a := ParseApproval(cfg.Approval) onerr
+        if not cfg.Quiet
+            cli.Error(
+                color.Dim("warning: unknown approval '{cfg.Approval}' — falling back to auto"),
+            )
+        return Approval.Auto
+
+    return a
 
 # resolveBaseURL picks the effective LLM base URL: explicit override >
 # legacy webui_url (only for the openwebui provider) > provider preset.
@@ -245,15 +390,66 @@ func resolveAPIKey(cfg: Config) string
         return env.GetOr(envName, "")
     return ""
 
+func resolveToolTimeout(cfg: Config) time.Duration
+    seconds := cfg.ToolTimeout
+    if seconds <= 0
+        seconds = defaultToolTimeout
+    return time.Duration(seconds) * time.Second
+
+func resolveRequestTimeout(cfg: Config) time.Duration
+    minutes := cfg.RequestTimeout
+    if minutes <= 0
+        minutes = defaultRequestTimeout
+    return time.Duration(minutes) * time.Minute
+
+func resolveReadLimit(cfg: Config) int
+    if cfg.ReadLimit <= 0
+        return defaultReadLimit
+    return cfg.ReadLimit
+
+func resolveResultLimit(cfg: Config) int
+    if cfg.ResultLimit <= 0
+        return defaultResultLimit
+    return cfg.ResultLimit
+
+# effectiveGitAllow returns the git subcommand allowlist — the configured
+# list when non-empty, otherwise the built-in default.
+func effectiveGitAllow(cfg: Config) list of string
+    if cfg.GitAllowList isnt empty
+        return cfg.GitAllowList
+    return defaultGitAllow()
+
 func saveConfig(cfg: Config) error
     path := defaultConfigPath()
     files.MkDirAll(files.Dirname(path))
     files.WriteJSON(cfg, path)
     return empty
 
+# maskedConfig returns a copy of cfg with every secret replaced by a
+# masked form — what `owui config` prints and what the configure wizard
+# echoes back.
+func maskedConfig(cfg: Config) Config
+    out := cfg
+    out.LLMAPIKey = maskKey(cfg.LLMAPIKey)
+    out.WebUIAPIKey = maskKey(cfg.WebUIAPIKey)
+    out.TerminalMCPAPIKey = maskKey(cfg.TerminalMCPAPIKey)
+    servers := make(MCPServers)
+    for name, s in cfg.MCPServers
+        s.APIKey = maskKey(s.APIKey)
+        servers[name] = s
+    out.MCPServers = servers
+    return out
+
+func maskKey(k: string) string
+    if k is empty
+        return ""
+    if len(k) < 8
+        return "--------"
+    return "{k[:4]}...{k[len(k) - 4:]}"
+
 func validateConfig(cfg: Config) error
     if cfg.MaxToolRounds < 0
-        return error "max_tool_rounds must be >= 0 (0 = default of 15)"
+        return error "max_tool_rounds must be >= 0 (0 = default of {defaultMaxRounds})"
     p := resolveProvider(cfg)
     if p equals Provider.Custom and (resolveBaseURL(cfg) is empty)
         return error "provider 'custom' requires llm_base_url to be set (config file or OWUI_LLM_BASE_URL)"
@@ -263,9 +459,17 @@ func validateConfig(cfg: Config) error
     # the endpoint itself.
     if p equals Provider.Ollama or p equals Provider.Custom
         return empty
-    if resolveAPIKey(cfg) is empty
+    if (resolveAPIKey(cfg) is empty) and not cfg.Quiet
         cli.Error(color.Dim(
             "warning: no API key configured for provider '{cfg.Provider}' — will work only if the endpoint allows anonymous access (set OWUI_LLM_API_KEY or run `owui configure`)",
         ))
         return empty
     return empty
+
+# warnIfApprovalHeadless explains, once, why `approval=ask` is denying
+# tools when there is no terminal to answer from.
+func warnIfApprovalHeadless(cfg: Config)
+    if resolveApproval(cfg) equals Approval.Ask and not term.IsTTY(os.Stdin) and not cfg.Quiet
+        cli.Error(color.Dim(
+            "warning: approval=ask but stdin is not a terminal — mutating tools will be denied",
+        ))

@@ -1,0 +1,131 @@
+# session_run_test.kuki — session persistence and run-mode helpers
+
+petiole main
+
+import "os"
+import "stdlib/files"
+import "stdlib/llm/chat"
+import "stdlib/string" as strpkg
+import "stdlib/test"
+import "testing"
+
+# withTempHome points HOME at a throwaway directory so session files never
+# touch the real one, and restores it afterwards.
+func withTempHome(t: reference testing.T) string
+    dir, err := files.TempDir("owui-home")
+    if err isnt empty
+        t.Fatal("tempdir: {err}")
+    prev := os.Getenv("HOME")
+    os.Setenv("HOME", dir) onerr discard
+    cleanup := func()
+        os.Setenv("HOME", prev) onerr discard
+        os.RemoveAll(dir) onerr discard
+    t.Cleanup(cleanup)
+    return dir
+
+# ---- session.kuki ----
+
+func TestSessionRoundTrip(t: reference testing.T)
+    withTempHome(t)
+    s, err := openSession("")
+    test.AssertNoError(t, err)
+    test.AssertNotEmpty(t, s.ID)
+
+    msgs := list of chat.Message{
+        chat.Message{Role: "user", Content: "hello there"},
+        chat.Message{Role: "assistant", Content: "hi!"},
+    }
+    test.AssertNoError(t, appendAll(s, msgs))
+
+    loaded, err := loadSession(s.ID)
+    test.AssertNoError(t, err)
+    test.AssertEqual(t, 2, len(loaded))
+    test.AssertEqual(t, "hello there", loaded[0].Content)
+    test.AssertEqual(t, "hi!", loaded[1].Content)
+
+    all, err := listSessions()
+    test.AssertNoError(t, err)
+    test.AssertEqual(t, 1, len(all))
+    test.AssertEqual(t, s.ID, all[0].ID)
+    test.AssertEqual(t, 1, all[0].Turns)
+    test.AssertEqual(t, "hello there", all[0].Preview)
+    test.AssertEqual(t, s.ID, latestSessionID())
+
+func TestSessionPathStaysInDirectory(t: reference testing.T)
+    p := sessionPath("../../etc/passwd")
+    test.AssertFalse(t, strpkg.Contains(p, ".."))
+    test.AssertTrue(t, strpkg.HasSuffix(p, ".jsonl"))
+
+func TestLoadSessionMissingIsError(t: reference testing.T)
+    withTempHome(t)
+    _, err := loadSession("does-not-exist")
+    test.AssertError(t, err)
+
+# ---- run.kuki ----
+
+func TestFriendlyMessageAddsHints(t: reference testing.T)
+    test.AssertContains(t, friendlyMessage(error "HTTP 401 Unauthorized"), "authentication failed")
+    test.AssertContains(t, friendlyMessage(error "HTTP 404 Not Found"), "`owui models`")
+    test.AssertContains(
+        t,
+        friendlyMessage(error "dial tcp 127.0.0.1:1: connect: connection refused"),
+        "`owui health`",
+    )
+    test.AssertContains(t, friendlyMessage(error "context canceled"), "interrupted")
+    # Unknown errors pass through untouched.
+    test.AssertEqual(t, "something odd", friendlyMessage(error "something odd"))
+
+func TestFriendlyErrorKeepsOriginalWhenNoHint(t: reference testing.T)
+    err := error "plain failure"
+    test.AssertTrue(t, friendlyError(err) equals err)
+
+func TestUsageFooterWithoutUsage(t: reference testing.T)
+    r := reference of RunResult{Rounds: 1}
+    test.AssertEqual(t, "(1 round(s), 0.0s)", usageFooter(r))
+
+func TestExpandFileRefsInlinesSmallTextFiles(t: reference testing.T)
+    dir, err := files.TempDir("owui-refs")
+    if err isnt empty
+        t.Fatal("tempdir: {err}")
+    defer os.RemoveAll(dir)
+    files.WriteString("package main\n", files.Join(dir, "main.go")) onerr discard
+    files.WriteBytes(list of byte{0x00, 0x01, 0x02}, files.Join(dir, "blob.bin")) onerr discard
+    files.WriteString(strpkg.Repeat("x", 205000), files.Join(dir, "huge.txt")) onerr discard
+
+    cwd := os.Getwd() onerr ""
+    os.Chdir(dir) onerr discard
+    restore := func()
+        os.Chdir(cwd) onerr discard
+    defer restore()
+
+    out := expandFileRefs("review @main.go please")
+    test.AssertContains(t, out, "--- main.go ---")
+    test.AssertContains(t, out, "package main")
+
+    # Missing, binary, and oversized files are left alone.
+    test.AssertEqual(t, "see @missing.go", expandFileRefs("see @missing.go"))
+    test.AssertEqual(t, "see @blob.bin", expandFileRefs("see @blob.bin"))
+    test.AssertEqual(t, "see @huge.txt", expandFileRefs("see @huge.txt"))
+    test.AssertEqual(t, "mail me at a@b.com", expandFileRefs("mail me at a@b.com"))
+
+func TestGatherPromptCombinesArgsAndStdin(t: reference testing.T)
+    # Under `go test` stdin is not a terminal and is empty, so only the
+    # positional text remains — and multiple args join with spaces.
+    out := gatherPrompt(list of string{"fix", "this"}, defaultConfig())
+    test.AssertEqual(t, "fix this", out)
+
+func TestHandleSlashCommands(t: reference testing.T)
+    cfg := defaultConfig()
+    a := reference of Agent{Bridge: reference of Bridge{LocalToolNames: make(StringSet)}, Config: cfg}
+    bridge := reference of Bridge{LocalToolNames: make(StringSet)}
+
+    test.AssertTrue(t, handleSlash(cfg, a, "/exit") is ChatAction.Exit)
+    test.AssertTrue(t, handleSlash(cfg, a, "/clear") is ChatAction.Clear)
+    test.AssertTrue(t, handleSlash(cfg, a, "/unknown-thing") is ChatAction.Send)
+    test.AssertTrue(t, handleSlash(cfg, a, "/help") is ChatAction.None)
+
+    handleSlash(cfg, a, "/model gpt-4o")
+    test.AssertEqual(t, "gpt-4o", a.Config.Model)
+
+    a.Bridge = bridge
+    test.AssertTrue(t, handleSlash(cfg, a, "/tools") is ChatAction.None)

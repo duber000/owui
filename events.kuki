@@ -1,0 +1,78 @@
+# events.kuki — machine-readable event stream for `owui --json`
+#
+# Emits one JSON object per line on stdout so a driver (foamy, a shell
+# pipeline, another agent) can follow a run without scraping stderr:
+#
+#   {"type":"session","id":"...","model":"...","tools":18}
+#   {"type":"thinking","delta":"..."}
+#   {"type":"text","delta":"..."}
+#   {"type":"tool_call","id":"call_1","name":"read_file","args":"{...}"}
+#   {"type":"tool_result","id":"call_1","name":"read_file","ok":true,"result":"..."}
+#   {"type":"usage","prompt":1234,"completion":567,"rounds":2,"seconds":4.2}
+#   {"type":"done","stop":"stop","content":"..."}
+#   {"type":"error","message":"..."}
+#
+# `stop` is "stop" (model finished), "length" (hit max_tokens),
+# "max_rounds" (ran out of tool rounds), or "interrupted" (Ctrl-C).
+# When disabled every call is a no-op, so callers wire the emitter
+# unconditionally and pay nothing in interactive mode.
+
+petiole main
+
+import "fmt"
+import "os"
+import "stdlib/json" as jsonpkg
+
+type Emitter
+    Enabled: bool
+    Out: reference os.File
+
+func newEmitter(enabled: bool) Emitter
+    return Emitter{Enabled: enabled, Out: os.Stdout}
+
+func emit(e: Emitter, fields: map of string to any)
+    if not e.Enabled
+        return
+    line := jsonpkg.String(fields) onerr
+        return
+
+    fmt.Fprintln(e.Out, line) onerr discard
+
+func emitSession(e: Emitter, id: string, model: string, tools: int)
+    emit(e, map of string to any{"type": "session", "id": id, "model": model, "tools": tools})
+
+func emitText(e: Emitter, delta: string)
+    emit(e, map of string to any{"type": "text", "delta": delta})
+
+func emitThinking(e: Emitter, delta: string)
+    emit(e, map of string to any{"type": "thinking", "delta": delta})
+
+func emitToolCall(e: Emitter, id: string, name: string, args: string)
+    emit(e, map of string to any{"type": "tool_call", "id": id, "name": name, "args": args})
+
+func emitToolResult(e: Emitter, id: string, name: string, ok: bool, result: string)
+    emit(
+        e,
+        map of string to any{"type": "tool_result", "id": id, "name": name, "ok": ok, "result": result},
+    )
+
+func emitApproval(e: Emitter, kind: string, detail: string, approved: bool)
+    emit(
+        e,
+        map of string to any{"type": "approval", "kind": kind, "detail": detail, "approved": approved},
+    )
+
+func emitUsage(e: Emitter, prompt: int, completion: int, rounds: int, seconds: float64)
+    emit(e, map of string to any{
+        "type": "usage",
+        "prompt": prompt,
+        "completion": completion,
+        "rounds": rounds,
+        "seconds": seconds,
+    })
+
+func emitDone(e: Emitter, stop: string, content: string)
+    emit(e, map of string to any{"type": "done", "stop": stop, "content": content})
+
+func emitError(e: Emitter, message: string)
+    emit(e, map of string to any{"type": "error", "message": message})

@@ -1,12 +1,18 @@
 # Bridge — MCP client that discovers tools and dispatches tool calls
 # Connects to multiple MCP servers via streamable HTTP transport
 # Converts between MCP tool format and stdlib/llm/chat tool format
+#
+# Besides tools, each server may expose resources (documents, configs) and
+# prompts (instruction templates). Resources are surfaced to the model as a
+# synthetic `read_resource` tool plus an index in the system prompt; prompts
+# are browsable via `owui prompts` and runnable via `owui prompt <name>`.
 
 petiole main
 
 import "context"
 import "stdlib/cli"
 import "stdlib/color"
+import "stdlib/ctx" as ctxpkg
 import "stdlib/json" as jsonpkg
 import "stdlib/jsonschema"
 import "stdlib/llm/chat"
@@ -14,11 +20,24 @@ import "stdlib/maps"
 import "stdlib/mcp"
 import "stdlib/regex"
 import "stdlib/slice"
+import "stdlib/string" as strpkg
+import "time"
+
+# mcpConnectTimeout bounds the initialize handshake so one hung server
+# can't stall every startup behind the default HTTP timeout.
+const mcpConnectTimeout: time.Duration = 5 * time.Second
+
+# defaultToolTimeout is the per-call MCP tool budget when config omits one.
+const bridgeToolTimeout: time.Duration = 120 * time.Second
 
 # sanitizeName keeps [a-zA-Z0-9_-] only, replacing everything else with an
 # underscore, because OpenAI's function-calling schema rejects other
 # characters — many MCP servers expose tool names with `/`, `.`, `:`, or spaces.
 var sanitizeRe = regex.MustCompile('[^a-zA-Z0-9_-]')
+
+# ReadResourceTool is the synthetic tool name the model calls to fetch an
+# MCP resource by URI.
+const ReadResourceTool: string = "read_resource"
 
 type ToolRoute
     ServerName: string
@@ -29,10 +48,47 @@ type BridgeServer
     URL: string
     Session: reference mcp.ClientSession
     Tools: list of mcp.ClientTool
+    Resources: list of mcp.ClientResource
+    Prompts: list of mcp.ClientPrompt
+
+# BridgeResource is one discovered resource, flattened across servers so
+# the model sees a single list.
+type BridgeResource
+    ServerName: string
+    URI: string
+    Name: string
+    Description: string
+    MIMEType: string
+
+# BridgePrompt is one discovered prompt template.
+type BridgePrompt
+    ServerName: string
+    Name: string
+    Description: string
+    Arguments: list of mcp.PromptArg
+
+# PromptResult decodes mcp.GetPrompt's wire shape so the text of each
+# message can be rendered without importing the go-sdk types directly.
+type PromptResult
+    Description: string as "description"
+    Messages: list of PromptMessage as "messages"
+
+type PromptMessage
+    Role: string as "role"
+    Content: PromptContent as "content"
+
+type PromptContent
+    Type: string as "type"
+    Text: string as "text"
 
 type Bridge
     Servers: list of reference BridgeServer
     ToolMap: map of string to ToolRoute
+    # Resources flattens every server's resources; ResourceMap routes a URI
+    # back to the server that owns it.
+    Resources: list of BridgeResource
+    ResourceMap: map of string to string
+    Prompts: list of BridgePrompt
     LocalTools: LocalTools
     LocalToolNames: StringSet
     # Failed records per-server connect/discovery failures so `owui health`
@@ -41,15 +97,21 @@ type Bridge
     # CmdHint is the allowlist description shown to the LLM in the
     # run_command tool schema — the effective list, not the built-in default.
     CmdHint: string
+    # ToolTimeout bounds each MCP tool call and resource read.
+    ToolTimeout: time.Duration
 
 type MCPFailures = map of string to error
 
-func connectBridges(ctx: context.Context, configs: MCPServers) (reference Bridge, error)
+func connectBridges(parent: context.Context, configs: MCPServers) (reference Bridge, error)
     b := reference of Bridge{
         Servers: empty list of reference BridgeServer,
         ToolMap: empty map of string to ToolRoute,
+        Resources: empty list of BridgeResource,
+        ResourceMap: empty map of string to string,
+        Prompts: empty list of BridgePrompt,
         LocalToolNames: make(StringSet),
         Failed: make(MCPFailures),
+        ToolTimeout: bridgeToolTimeout,
     }
 
     # Iterate servers in sorted order — map iteration order is random, and
@@ -59,7 +121,7 @@ func connectBridges(ctx: context.Context, configs: MCPServers) (reference Bridge
         if cfg.Disabled
             continue
 
-        session := connectOne(ctx, cfg) onerr
+        session := connectOne(parent, cfg) onerr
             b.Failed[name] = error
             cli.Error(color.Dim("warning: MCP {name} ({cfg.URL}) connect failed: {error}"))
             continue
@@ -67,21 +129,48 @@ func connectBridges(ctx: context.Context, configs: MCPServers) (reference Bridge
         server := reference of BridgeServer{Name: name, URL: cfg.URL, Session: session}
 
         # Refresh tools for this server
-        tools := mcp.ListTools(ctx, session) onerr
+        tools := mcp.ListTools(parent, session) onerr
             b.Failed[name] = error
             cli.Error(color.Dim("warning: MCP {name} ({cfg.URL}) list tools failed: {error}"))
             mcp.Close(session)
             continue
 
         server.Tools = tools
+        # Resources and prompts are optional server features — a server that
+        # doesn't implement them answers with an error, which is fine.
+        server.Resources = mcp.ListResources(parent, session) onerr
+            fallback empty list of mcp.ClientResource
+
+        server.Prompts = mcp.ListPrompts(parent, session) onerr
+            fallback empty list of mcp.ClientPrompt
+
         b.Servers = append(b.Servers, server)
+
+        for _, r in server.Resources
+            _, taken := b.ResourceMap[r.URI]
+            if not taken
+                b.ResourceMap[r.URI] = name
+                b.Resources = append(b.Resources, BridgeResource{
+                    ServerName: name,
+                    URI: r.URI,
+                    Name: r.Name,
+                    Description: r.Description,
+                    MIMEType: r.MIMEType,
+                })
+        for _, p in server.Prompts
+            b.Prompts = append(b.Prompts, BridgePrompt{
+                ServerName: name,
+                Name: p.Name,
+                Description: p.Description,
+                Arguments: p.Arguments,
+            })
 
         # Map prefixed names to this server. Local (built-in) tools and
         # earlier servers win name collisions; losers are skipped with a
         # warning instead of silently shadowing a tool.
         for _, t in tools
             prefixed := prefixedToolName(name, t.Name)
-            if isLocalToolName(prefixed)
+            if isLocalToolName(prefixed) or prefixed equals ReadResourceTool
                 cli.Error(color.Dim(
                     "warning: MCP {name} tool '{t.Name}' collides with built-in tool '{prefixed}' — skipping",
                 ))
@@ -96,15 +185,16 @@ func connectBridges(ctx: context.Context, configs: MCPServers) (reference Bridge
 
     return b, empty
 
-func connectOne(ctx: context.Context, cfg: MCPServerConfig) (reference mcp.ClientSession, error)
+func connectOne(parent: context.Context, cfg: MCPServerConfig) (reference mcp.ClientSession, error)
+    bounded := ctxpkg.WithTimeout(ctxpkg.FromContext(parent), mcpConnectTimeout).Ctx
     if cfg.APIKey isnt empty
-        return mcp.BearerConnect(ctx, cfg.URL, cfg.APIKey)
+        return mcp.BearerConnect(bounded, cfg.URL, cfg.APIKey)
 
-    return mcp.Connect(ctx, cfg.URL)
+    return mcp.Connect(bounded, cfg.URL)
 
 func closeBridges(b: reference Bridge) error
     for _, s in b.Servers
-        mcp.Close(s.Session)
+        mcp.Close(s.Session) onerr discard
     if b.LocalToolNames isnt empty
         closeLocalTools(b.LocalTools) onerr return error
     return empty
@@ -136,11 +226,32 @@ func isLocalToolName(name: string) bool
             return true
     return false
 
-# bridgeTools returns all tools — built-in local tools first, then
-# MCP-discovered. Names that collide with a built-in or an earlier server's
-# tool are skipped (first wins), matching how connectBridges builds ToolMap.
+# readResourceToolDef is the synthetic tool that lets the model pull an MCP
+# resource mid-turn without a special code path in the agent loop.
+func readResourceToolDef() chat.Tool
+    schema := jsonschema.Schema(list of jsonschema.Property{
+        jsonschema.Prop(
+            "uri",
+            jsonschema.String,
+            "Resource URI exactly as listed in the available resources",
+        ),
+    })
+        |> jsonschema.Required(list of string{"uri"})
+    return chat.Tool{
+        Type: "function",
+        Function: chat.ToolFunction{
+            Name: ReadResourceTool,
+            Description: "Read a document or data resource exposed by a connected MCP server. Only the URIs listed in the system prompt's resources section are valid.",
+            Parameters: schema,
+        },
+    }
+
+# bridgeTools returns all tools — built-in local tools first, the synthetic
+# read_resource when any server exposes resources, then MCP-discovered
+# tools. Names that collide with a built-in or an earlier server's tool are
+# skipped (first wins), matching how connectBridges builds ToolMap.
 func bridgeTools(b: reference Bridge) list of chat.Tool
-    tools := make(list of chat.Tool, 0, len(b.ToolMap) + len(b.LocalToolNames))
+    tools := make(list of chat.Tool, 0, len(b.ToolMap) + len(b.LocalToolNames) + 1)
 
     if b.LocalToolNames isnt empty
         tools = append(tools, many localToolDefs(b.CmdHint))
@@ -148,6 +259,11 @@ func bridgeTools(b: reference Bridge) list of chat.Tool
     seen := make(StringSet)
     for _, t in allLocalTools()
         seen[t.String()] = true
+    seen[ReadResourceTool] = true
+
+    if b.Resources isnt empty
+        tools = append(tools, readResourceToolDef())
+
     for _, s in b.Servers
         for _, t in s.Tools
             prefixed := prefixedToolName(s.Name, t.Name)
@@ -167,12 +283,40 @@ func bridgeTools(b: reference Bridge) list of chat.Tool
 
 func bridgeToolCount(b: reference Bridge) int
     serverCounts := b.Servers |> slice.Map(s => len(s.Tools))
-    return len(b.LocalToolNames) + slice.Sum(serverCounts)
+    extra := 0
+    if b.Resources isnt empty
+        extra = 1
+    return len(b.LocalToolNames) + extra + slice.Sum(serverCounts)
 
-# callBridgeTool dispatches a tool call — built-in tools first, then MCP servers.
-func callBridgeTool(ctx: context.Context, b: reference Bridge, name: string, argsJSON: string) (string, error)
+# bridgeResourceIndex renders the resource list for the system prompt so
+# the model knows what it can read passively. Empty when none exist.
+func bridgeResourceIndex(b: reference Bridge) string
+    if b.Resources is empty
+        return ""
+    lines := empty list of string
+    for _, r in b.Resources
+        line := "- {r.URI}"
+        if r.Description isnt empty
+            line = "{line} — {r.Description}"
+        else if r.MIMEType isnt empty
+            line = "{line} ({r.MIMEType})"
+        lines = append(lines, line)
+    return strpkg.Join(lines, "\n")
+
+# callBridgeTool dispatches a tool call — built-in tools, the synthetic
+# read_resource, then MCP servers. Each MCP call is bounded by the bridge
+# timeout so a hung server can't stall the turn forever.
+func callBridgeTool(parent: context.Context, b: reference Bridge, name: string, argsJSON: string) (string, error)
     if b.LocalToolNames[name]
         return dispatchLocalTool(b.LocalTools, name, argsJSON)
+
+    if name equals ReadResourceTool
+        a := jsonpkg.Parse of readResourceArgs from argsJSON onerr
+            return "", error "read_resource: bad args"
+
+        if a.URI is empty
+            return "", error "read_resource: missing uri"
+        return callBridgeResource(parent, b, a.URI)
 
     route, ok := b.ToolMap[name]
     if not ok
@@ -182,7 +326,56 @@ func callBridgeTool(ctx: context.Context, b: reference Bridge, name: string, arg
     if server equals empty
         return "", error "server {route.ServerName} not connected"
 
-    return invokeMCPTool(ctx, server, route.OriginalName, argsJSON)
+    return invokeMCPTool(parent, b, server, route.OriginalName, argsJSON)
+
+type readResourceArgs
+    URI: string as "uri"
+
+# callBridgeResource reads a resource from the server that owns its URI.
+# Contents are passed through as their JSON wire form — text, blob, or a
+# multi-part resource all survive intact.
+func callBridgeResource(parent: context.Context, b: reference Bridge, uri: string) (string, error)
+    owner, ok := b.ResourceMap[uri]
+    if not ok
+        return "", error "read_resource: unknown uri {uri}"
+    server := findServer(b, owner)
+    if server equals empty
+        return "", error "server {owner} not connected"
+
+    bounded := ctxpkg.WithTimeout(ctxpkg.FromContext(parent), b.ToolTimeout).Ctx
+    contents := mcp.ReadResource(bounded, server.Session, uri) onerr return "", error
+    text := jsonpkg.String(contents) onerr
+        return "[resource {uri}: {len(contents)} part(s)]", empty
+
+    return text, empty
+
+# bridgeGetPrompt fetches a prompt template and renders its messages as
+# text, so `owui prompt review` can seed a run with a server-defined
+# instruction.
+func bridgeGetPrompt(parent: context.Context, b: reference Bridge, name: string, args: map of string to string) (string, error)
+    for _, p in b.Prompts
+        if p.Name equals name or "{p.ServerName}_{p.Name}" equals name
+            server := findServer(b, p.ServerName)
+            if server equals empty
+                return "", error "server {p.ServerName} not connected"
+            bounded := ctxpkg.WithTimeout(ctxpkg.FromContext(parent), b.ToolTimeout).Ctx
+            result := mcp.GetPrompt(bounded, server.Session, p.Name, args) onerr return "", error
+            raw := jsonpkg.String(dereference result) onerr
+                return "", error "prompt {name}: undecodable result: {error:w}"
+
+            parsed := jsonpkg.Parse of PromptResult from raw onerr
+                return "", error "prompt {name}: bad result: {error:w}"
+
+            lines := empty list of string
+            if parsed.Description isnt empty
+                lines = append(lines, "# {parsed.Description}")
+            for _, m in parsed.Messages
+                if m.Content.Text isnt empty
+                    lines = append(lines, m.Content.Text)
+                else
+                    lines = append(lines, "[{m.Role}: {m.Content.Type}]")
+            return strpkg.Join(lines, "\n\n"), empty
+    return "", error "unknown prompt: {name}"
 
 func findServer(b: reference Bridge, name: string) reference BridgeServer
     for _, s in b.Servers
@@ -190,12 +383,13 @@ func findServer(b: reference Bridge, name: string) reference BridgeServer
             return s
     return empty
 
-func invokeMCPTool(ctx: context.Context, s: reference BridgeServer, name: string, argsJSON: string) (string, error)
+func invokeMCPTool(parent: context.Context, b: reference Bridge, s: reference BridgeServer, name: string, argsJSON: string) (string, error)
     args := empty map of string to any
     if argsJSON isnt empty and argsJSON isnt "{}"
         args = jsonpkg.Parse of jsonschema.Object from argsJSON onerr explain "invalid tool arguments"
 
-    result := mcp.CallTool(ctx, s.Session, name, args) onerr return "", error
+    bounded := ctxpkg.WithTimeout(ctxpkg.FromContext(parent), b.ToolTimeout).Ctx
+    result := mcp.CallTool(bounded, s.Session, name, args) onerr return "", error
 
     if result.IsError
         return "ERROR: {result.Text}", empty

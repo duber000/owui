@@ -1,0 +1,249 @@
+# commands.kuki — inspection and utility subcommands
+#
+#   sessions    list saved chat sessions
+#   resources   list MCP resources exposed by configured servers
+#   prompts     list MCP prompt templates
+#   prompt      render (or run) an MCP prompt template
+#   completion  emit a shell completion script
+#   version     print the version
+
+petiole main
+
+import "context"
+import "stdlib/cli"
+import "stdlib/color"
+import "stdlib/json" as jsonpkg
+import "stdlib/slice"
+import "stdlib/string" as strpkg
+import "stdlib/table"
+import "time"
+
+func sessionsCmd() reference cli.Command
+    return cli.NewCommand("sessions", "List saved chat sessions, newest first")
+        |> cli.ActionE(runSessionsCmd)
+
+func runSessionsCmd(args: cli.Args) error
+    all := listSessions() onerr return error
+    if cli.GetBool(args, "json")
+        return jsonpkg.WriteOutput(map of string to any{"sessions": all})
+
+    if all is empty
+        print(color.Dim("no saved sessions yet — every run is saved to {sessionsDir()}"))
+        return empty
+
+    print(color.Dim("sessions dir: {sessionsDir()}"))
+    t := table.New(list of string{"id", "modified", "turns", "preview"})
+    for _, s in all
+        modified := time.Unix(s.Modified, 0).Format("2006-01-02 15:04")
+        t = t |> table.AddRowValues(s.ID, modified, s.Turns, s.Preview)
+    table.Print(t)
+    return empty
+
+func resourcesCmd() reference cli.Command
+    return cli.NewCommand("resources", "List resources exposed by configured MCP servers")
+        |> cli.ActionE(runResourcesCmd)
+
+func runResourcesCmd(args: cli.Args) error
+    cfg := loadConfig() onerr return error
+    ctx := context.Background()
+    bridge := connectBridges(ctx, cfg.MCPServers) onerr return error
+    defer closeBridges(bridge)
+
+    if cli.GetBool(args, "json")
+        return jsonpkg.WriteOutput(map of string to any{"resources": bridge.Resources})
+
+    if bridge.Resources is empty
+        print(color.Dim("no resources — no MCP server is configured or none exposes them"))
+        return empty
+    print(color.Bold(color.Cyan("Available resources:")))
+    for _, r in bridge.Resources
+        print("  {color.Yellow(r.URI)} {color.Dim("[{r.ServerName}]")} {r.Description}")
+    return empty
+
+func promptsCmd() reference cli.Command
+    return cli.NewCommand("prompts", "List prompt templates exposed by configured MCP servers")
+        |> cli.ActionE(runPromptsCmd)
+
+func runPromptsCmd(args: cli.Args) error
+    cfg := loadConfig() onerr return error
+    ctx := context.Background()
+    bridge := connectBridges(ctx, cfg.MCPServers) onerr return error
+    defer closeBridges(bridge)
+
+    if cli.GetBool(args, "json")
+        return jsonpkg.WriteOutput(map of string to any{"prompts": bridge.Prompts})
+
+    if bridge.Prompts is empty
+        print(color.Dim("no prompts — no MCP server is configured or none exposes them"))
+        return empty
+    print(color.Bold(color.Cyan("Available prompts:")))
+    for _, p in bridge.Prompts
+        argsText := ""
+        if p.Arguments isnt empty
+            names := p.Arguments |> slice.Map(a => a.Name)
+            argsText = color.Dim(" ({strpkg.Join(names, ", ")})")
+        print("  {color.Yellow(p.Name)}{argsText} {color.Dim("[{p.ServerName}]")} {p.Description}")
+    return empty
+
+func promptCmd() reference cli.Command
+    return cli.NewCommand("prompt", "Render an MCP prompt template; --run sends it to the agent")
+        |> cli.RequiredArg("name", "Prompt name (see `owui prompts`)")
+        |> cli.BoolFlag(
+            "run",
+            "Run the rendered prompt through the agent instead of printing it",
+            false,
+        )
+        |> cli.BoolFlag("ask", "Confirm before every state-changing tool call", false)
+        |> cli.BoolFlag("yolo", "Never ask for confirmation", false)
+        |> cli.ActionE(runPromptCmd)
+
+func runPromptCmd(args: cli.Args) error
+    cfg := loadConfig() onerr return error
+    ctx := context.Background()
+    bridge := connectBridges(ctx, cfg.MCPServers) onerr return error
+    defer closeBridges(bridge)
+    bridge.ToolTimeout = resolveToolTimeout(cfg)
+    if cfg.BuiltInTools
+        registerLocalTools(bridge, cfg) onerr discard
+
+    # Extra positionals are template arguments, either key=value or bare.
+    promptArgs := empty map of string to string
+    values := cli.GetRest(args, "prompt")
+    if len(values) > 1
+        for _, v in slice.Skip(values, 1)
+            parts := strpkg.SplitN(v, "=", 2)
+            promptArgs[slice.GetOr(parts, 0, "")] = slice.GetOr(parts, 1, "")
+
+    name := cli.GetString(args, "name")
+    rendered := bridgeGetPrompt(ctx, bridge, name, promptArgs) onerr return error
+
+    if not cli.GetBool(args, "run")
+        print(rendered)
+        return empty
+
+    opts := parseRunOptions(cli.NewArgs(empty map of string to string))
+    opts.Ask = cli.GetBool(args, "ask")
+    opts.Yolo = cli.GetBool(args, "yolo")
+    opts.Quiet = cli.GetBool(args, "quiet")
+    opts.JSON = cli.GetBool(args, "json")
+    return agentMain(cfg, opts, rendered, bridge, empty, openSessionBestEffort(""))
+
+func completionCmd() reference cli.Command
+    return cli.NewCommand("completion", "Generate a shell completion script: bash | zsh | fish")
+        |> cli.RequiredArg("shell", "bash, zsh, or fish")
+        |> cli.ActionE(runCompletionCmd)
+
+func runCompletionCmd(args: cli.Args) error
+    shell := cli.GetString(args, "shell")
+    switch shell
+        when "bash"
+            print(completionBash())
+        when "zsh"
+            print(completionZsh())
+        when "fish"
+            print(completionFish())
+        default
+            return error "unsupported shell '{shell}' — use bash, zsh, or fish"
+    return empty
+
+# completionCommands is the shared subcommand list for every shell script.
+func completionCommands() list of string
+    return list of string{
+        "chat",
+        "tools",
+        "models",
+        "health",
+        "config",
+        "configure",
+        "sessions",
+        "resources",
+        "prompts",
+        "prompt",
+        "completion",
+        "version",
+        "help",
+    }
+
+# completionFlags is the shared root flag list. Model names are deliberately
+# not completed dynamically — that would hit the network on every TAB.
+func completionFlags() list of string
+    return list of string{
+        "--model",
+        "-m",
+        "--chat",
+        "-c",
+        "--continue",
+        "--resume",
+        "--system",
+        "-S",
+        "--raw",
+        "--json",
+        "--quiet",
+        "-q",
+        "--no-tools",
+        "--tools",
+        "--ask",
+        "--yolo",
+        "--max-rounds",
+        "--temperature",
+        "--timeout",
+        "--verbose",
+        "--help",
+        "--version",
+    }
+
+func completionBash() string
+    return strpkg.Join(list of string{
+        '# bash completion for owui',
+        '_owui() {',
+        '    local cur prev words cword',
+        '    cur="${COMP_WORDS[COMP_CWORD]}"',
+        '    prev="${COMP_WORDS[COMP_CWORD-1]}"',
+        "    local cmds=\"" + strpkg.Join(completionCommands(), " ") + "\"",
+        "    local flags=\"" + strpkg.Join(completionFlags(), " ") + "\"",
+        '    local subflags="--schema --run --ask --yolo --resume --continue --no-tools --json --quiet"',
+        '    case "$prev" in',
+        '        -m|--model|--system|-S|--resume|--temperature|--timeout|--max-rounds) return 0 ;;',
+        '    esac',
+        '    local i cmd',
+        '    for ((i=1; i < COMP_CWORD; i++)); do',
+        '        case "${COMP_WORDS[i]}" in -*) ;; *) cmd="${COMP_WORDS[i]}"; break ;; esac',
+        '    done',
+        '    if [[ -n "$cmd" ]]; then',
+        '        COMPREPLY=( $(compgen -W "$subflags $flags" -- "$cur") )',
+        '    else',
+        '        COMPREPLY=( $(compgen -W "$cmds $flags" -- "$cur") )',
+        '    fi',
+        "}",
+        'complete -o default -F _owui owui',
+    }, "\n"
+    )
+
+func completionZsh() string
+    return strpkg.Join(list of string{
+        '#compdef owui',
+        '_owui() {',
+        '    local -a cmds flags',
+        "    cmds=(" + strpkg.Join(completionCommands(), " ") + ")",
+        "    flags=(" + strpkg.Join(completionFlags(), " ") + ")",
+        '    _arguments -S -A "-*" $flags "1:command:($cmds)" "*::arg:->args"',
+        "}",
+        '_owui "$@"',
+    }, "\n"
+    )
+
+func completionFish() string
+    lines := empty list of string
+    for c in completionCommands()
+        lines = append(lines, "complete -c owui -f -a \"{c}\"")
+    for f in completionFlags()
+        lines = append(lines, "complete -c owui -f -a \"{f}\"")
+    return strpkg.Join(lines, "\n")
+
+func versionCmd() reference cli.Command
+    return cli.NewCommand("version", "Print the version")
+        |> cli.ActionE(runVersionCmd)
+
+func runVersionCmd(args: cli.Args) error
+    print("owui {version}")
+    return empty

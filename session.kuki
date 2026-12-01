@@ -1,0 +1,121 @@
+# session.kuki — persisted chat sessions
+#
+# Every chat turn (and every one-shot run) appends its messages as JSON
+# lines to ~/.config/owui/sessions/<id>.jsonl, so `owui --continue` and
+# `owui --resume <id>` can pick a conversation back up. The format is the
+# wire shape of stdlib/llm/chat.Message, nothing owui-specific, so the
+# files stay inspectable and portable.
+
+petiole main
+
+import "os"
+import "sort"
+import "stdlib/files"
+import "stdlib/json" as jsonpkg
+import "stdlib/llm/chat"
+import "stdlib/slice"
+import "stdlib/string" as strpkg
+import "stdlib/uuid"
+
+const sessionExt: string = ".jsonl"
+
+# SessionMeta is one row of `owui sessions`.
+type SessionMeta
+    ID: string as "id"
+    Path: string as "path"
+    Modified: int64 as "modified"
+    Size: int64 as "size"
+    Turns: int as "turns"
+    # Preview is the first user message, truncated — enough to recognise a
+    # session in a listing.
+    Preview: string as "preview"
+
+func sessionsDir() string
+    home := os.UserHomeDir() onerr ""
+    return files.Join(home, ".config", "owui", "sessions")
+
+func newSessionID() string
+    return uuid.String(uuid.NewV7())
+
+# sessionPath maps an id to its file. Only the basename is used so a
+# hostile id can't traverse out of the sessions directory.
+func sessionPath(id: string) string
+    safe := strpkg.TrimPrefix(strpkg.TrimPrefix(id, "/"), "../")
+    return files.Join(sessionsDir(), "{safe}{sessionExt}")
+
+# Session is an open handle on one session file.
+type Session
+    ID: string
+    Path: string
+
+# openSession returns a handle for id, creating the directory on demand.
+# An empty id mints a new one.
+func openSession(id: string) (Session, error)
+    if id is empty
+        id = newSessionID()
+    s := Session{ID: id, Path: sessionPath(id)}
+    files.MkDirAll(sessionsDir())
+    return s, empty
+
+# Append writes one message as a JSON line.
+func appendMessage(s: Session, m: chat.Message) error
+    return files.AppendJSON(m, s.Path)
+
+# AppendAll writes a whole exchange (what one agent turn produced).
+func appendAll(s: Session, msgs: list of chat.Message) error
+    for _, m in msgs
+        appendMessage(s, m) onerr return error
+    return empty
+
+# Load reads every message of a session back into chat history. Blank
+# lines are skipped; a corrupt line aborts the load rather than silently
+# dropping context the model was promised.
+func loadSession(id: string) (list of chat.Message, error)
+    data := files.ReadString(sessionPath(id)) onerr
+        return empty list of chat.Message, error "session {id}: {error:w}"
+
+    msgs := empty list of chat.Message
+    for line in strpkg.Lines(data)
+        if strpkg.TrimSpace(line) is empty
+            continue
+        m := jsonpkg.Parse of chat.Message from line onerr
+            return empty list of chat.Message, error "session {id}: corrupt line: {error:w}"
+
+        msgs = append(msgs, m)
+    return msgs, empty
+
+# listSessions returns every stored session, newest first.
+func listSessions() (list of SessionMeta, error)
+    entries := files.ListEntries(sessionsDir()) onerr
+        return empty list of SessionMeta, empty
+
+    out := empty list of SessionMeta
+    for _, e in entries
+        if e.IsDir or not strpkg.HasSuffix(e.Name, sessionExt)
+            continue
+        id := strpkg.TrimSuffix(e.Name, sessionExt)
+        meta := SessionMeta{ID: id, Path: e.Path, Modified: e.ModTime, Size: e.Size}
+        data := files.ReadStringOr(e.Path, "")
+        for line in strpkg.Lines(data)
+            if strpkg.TrimSpace(line) is empty
+                continue
+            m := jsonpkg.Parse of chat.Message from line onerr
+                continue
+
+            if m.Role equals chat.MessageRoleUser
+                meta.Turns = meta.Turns + 1
+                if meta.Preview is empty
+                    if m.Content is string as text
+                        meta.Preview = strpkg.Truncate(strpkg.TrimSpace(text), 80)
+        out = append(out, meta)
+    newerFirst := func(i: int, j: int) bool
+        return out[i].Modified > out[j].Modified
+    sort.Slice(out, newerFirst)
+    return out, empty
+
+# latestSessionID returns the most recently modified session, or empty.
+func latestSessionID() string
+    all := listSessions() onerr empty
+    if all is empty
+        return ""
+    return slice.FirstOr(all, SessionMeta{}).ID
