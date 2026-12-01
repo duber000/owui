@@ -3,7 +3,7 @@ type: Agent Instructions
 title: AGENTS.md — owui repository guide
 description: Guidelines, verification commands, and architecture notes for agents working in owui.
 tags: [agents, conventions, kukicha, owui, cli, llm, mcp]
-generated: { by: goose, at: 2026-11-30T22:30:00-05:00 }
+generated: { by: mistral/vibe, at: 2026-12-01T04:00:00Z }
 verified:
 stale_after: 2026-12-26T00:00:00Z
 status: stable
@@ -62,11 +62,10 @@ kukicha build .            # produces ./owui and a generated ./main.go
 - In `--json` mode **only** `events.kuki` output goes to stdout. Tool indicators, thinking, banners, and warnings go to stderr in every mode.
 
 ### 5. Kukicha gotchas hit in this repo
-- Import `stdlib/ctx` as `ctxpkg` and never name a parameter `ctx` — the transpiler rewrites any `ctx.` to the package alias.
-- Compare variant enums with `is`, never `equals` (it lowers to an invalid struct comparison).
+- Import `stdlib/ctx` as `ctxpkg` and never name a parameter `ctx` — the transpiler rewrites any `ctx.` to the package alias (still broken in kukicha v0.86.12 and main; upstream bd-aa6c9afda984).
+- Compare variant enums with `is`, never `equals` — it lowers to a plain Go interface comparison that checks green even with non-comparable payloads and panics at runtime (upstream lint ask bd-0a110573ac51).
 - `defer f() onerr …` is invalid; in error-returning functions plain `defer f()` propagates. Use `defer onerr` for error-only cleanup.
-- Two-value `if x, ok := …` init is not supported — bind first, then test.
-- `make(channel of T)`, `for i from a through b` for inclusive bounds, `strpkg.Lines` is a plain split.
+- `make(channel of T)` (the bare paren-less spelling does not parse — upstream bd-9f6ba28f90f3), `for i from a through b` for inclusive bounds, `strpkg.Lines` is a plain split (keeps `\r` from CRLF and the trailing empty line).
 
 <!-- kukicha:start -->
 # Kukicha
