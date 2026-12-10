@@ -4,3 +4,7 @@ owui
 main.go
 .agents/skills/kukicha/SKILL.md
 *_test.go
+/agent_config_test.go
+/main.go
+/local_tools_test.go
+/session_run_test.go

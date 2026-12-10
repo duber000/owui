@@ -1,10 +1,10 @@
 module owui
 
-go 1.27.4
+go 1.27.5
 
 replace kukicha.org/stdlib => ./.kukicha/stdlib
 
-require kukicha.org/stdlib v0.86.13
+require kukicha.org/stdlib v0.86.14
 
 require (
 	github.com/google/jsonschema-go v0.4.3 // indirect
